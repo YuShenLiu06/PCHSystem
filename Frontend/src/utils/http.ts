@@ -29,6 +29,24 @@ const NO_REFRESH_URLS = new Set(['/auth/login', '/auth/exchange', '/auth/refresh
 // 并发去重：多个请求同时 401 时共享一次 refresh；in-flight 期间后续 401 await 同一个 promise。
 let refreshPromise: Promise<void> | null = null
 
+/**
+ * 判定 /auth/refresh 失败是否属于瞬态网络或服务端异常（无响应 / 5xx）。
+ * 仅在凭证明确失效（401/403）或响应体异常时才清场踢回登录，避免公网抖动误杀会话。
+ */
+function isTransientRefreshError(e: unknown): boolean {
+  if (typeof e !== 'object' || e === null) return false
+  const err = e as {
+    isAxiosError?: boolean
+    response?: { status?: number }
+    code?: string
+    config?: unknown
+  }
+  if (err.response && typeof err.response.status === 'number') {
+    return err.response.status >= 500
+  }
+  return err.isAxiosError === true || typeof err.code === 'string' || 'config' in err
+}
+
 /** 用 refresh token 续签并整包更新 store（tokens + player + account，顺手刷新 display_name）。 */
 function refreshSession(): Promise<void> {
   if (refreshPromise) return refreshPromise
@@ -44,11 +62,13 @@ function refreshSession(): Promise<void> {
       )
     })
     .catch((e) => {
-      // refresh 失败（refresh token 过期 / 被吊销 / 后端 5xx）→ 清场 + 跳登录。
+      // 仅凭证失效（401/403）或响应体异常才清场跳登录；公网超时 / 断连 / 5xx 保留登录态。
       // 放此层而非各调用方 catch：并发 401 共享同一 promise，此 catch 只执行一次，
       // 避免多个 awaiter 各自 clear + push 造成 double navigation（CR #1）。
-      auth.clear()
-      if (!router.currentRoute.value.meta?.public) router.push('/auth')
+      if (!isTransientRefreshError(e)) {
+        auth.clear()
+        if (!router.currentRoute.value.meta?.public) router.push('/auth')
+      }
       throw e
     })
     .finally(() => {
@@ -84,12 +104,12 @@ http.interceptors.response.use(
         return Promise.reject(err)
       }
       try {
-        // refresh 失败已在 refreshSession 内部 clear + push（只一次，CR #1）
+        // refresh 失败已在 refreshSession 内部按错误类型处理（仅凭证失效才 clear + push，CR #1）
         await refreshSession()
         // 重放原请求；请求拦截器自动注入新 access token；打 _replayed 标记防重放后再次 401 递归续签
         return http({ ...err.config, _replayed: true } as AxiosRequestConfig)
-      } catch {
-        return Promise.reject(err)
+      } catch (refreshErr) {
+        return Promise.reject(refreshErr)
       }
     }
 
