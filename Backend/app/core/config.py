@@ -61,6 +61,21 @@ class Settings(BaseSettings):
     # 归档根目录绝对路径（迁移 0009 sheet 三阶段生命周期的 archived 产物落盘位置）。
     # 空串 = 未配置：归档端点返 503，不启动 fail-fast 避免阻塞其他端点（计划 §归档服务 config）。
     archive_root: str = ""
+    # 全服世界地图瓦片磁盘根目录（迁移 0025 worldmap；独立于 ARCHIVE_ROOT，绝不混入 wiki 归档）。
+    # 空串 = 未配置：瓦片读写/渲染端点返 503，不阻断服务启动。
+    map_data_root: str = ""
+    # 可选：Minecraft 服务端世界存档根目录（含 region/*.mca、DIM-1/region/*.mca、DIM1/region/*.mca）。
+    # 后端从该目录只读解析已点亮区块的 2D 表面并生成瓦片；空串 = 未挂世界目录。
+    mc_world_root: str = ""
+    # 全服世界地图运行时默认开关（system.settings worldmap.* 无值时回退）：
+    worldmap_sync_enabled: bool = True
+    worldmap_auto_render_enabled: bool = True
+    worldmap_refresh_interval_seconds: int = 300
+    worldmap_max_chunks_per_sync: int = 2048
+    worldmap_enable_pixel_delta: bool = True
+    worldmap_version_retention_count: int = 20
+    worldmap_version_retention_days: int = 30
+    worldmap_gc_interval_hours: int = 24
     # 可选：仅加载静态 TemplateSection 覆盖文案（产品/运营改 header/footer 不动代码）。
     # 空串 = 不加载；目录不存在时 loader 静默返空。
     markdown_fragments_dir: str = ""

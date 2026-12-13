@@ -141,6 +141,7 @@ PCHSystem/
 | parsing API | [`Docs/architecture/api/parsing.md`](./Docs/architecture/api/parsing.md) | `POST /parsing/litematic` 投影解析 + `POST /parsing/nbt` Create 蓝图解析 + 中文翻译 + ABC 架构 / `POST /sheets/from-items` 批量建表 |
 | construction API | [`Docs/architecture/api/construction.md`](./Docs/architecture/api/construction.md) | `POST /v1/construction/report` 施工方块净放置上报（双通道：service-token 多玩家 / JWT[mod_id]）· 严格单源 · 归因三分支 · 切源两端点 · admin 设置/白名单 · **默认追踪器实现契约 C-1~C-10**（供 MCDR PR） · 归档/结算接入契约（D8） |
 | scoring API | [`Docs/architecture/api/scoring.md`](./Docs/architecture/api/scoring.md) | POST /v1/scoring/credit·debit 批量记账（仅 service-token · append-only ledger · 幂等键 · 透支开关）+ GET /v1/scoring/ledger 多角色流水分页（player_uuid / 特权专用 account_id 过滤，迁移 0024）+ POST /v1/scoring/admin/adjust（**仅特权 JWT**，admin ≠ service-token）+ GET /v1/scoring/admin/players 玩家联想 + GET /v1/scoring/admin/balances 余额排名（积分管理面板双 tab + 余额行下钻流水抽屉）|
+| worldmap API | [`Docs/architecture/api/worldmap.md`](./Docs/architecture/api/worldmap.md) | 全服共享地图雏形（迁移 0025 `worldmap` schema + 独立卷 `MAP_DATA_ROOT`）：MC 原生区块点亮上报 + 服务器 Anvil `.mca` 2D 表面渲染与金字塔 + 固定周期按最新时间覆盖 + 瓦片版本历史与回滚 + 公共/个人/共享标点严格隔离 + 鼠标悬停区块贡献者归属（零积分耦合、不同步生物雷达）|
 
 ---
 

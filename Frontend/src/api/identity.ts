@@ -55,6 +55,14 @@ export interface BindResultResponse {
   account: AccountBrief
 }
 
+/** 一次性客户端模组授权码响应（POST /auth/mod-code） */
+export interface ModAuthCodeResponse {
+  code: string
+  mod_id: string
+  expires_in: number
+  expires_at: string
+}
+
 /** POST /auth/exchange —— 一次性 token 换 JWT pair */
 export async function exchangeToken(token: string): Promise<AuthResponse> {
   const { data } = await http.post<AuthResponse>('/auth/exchange', { token })
@@ -116,4 +124,37 @@ export async function confirmBind(shortCode: string): Promise<BindResultResponse
 export async function claimBind(username: string, password: string): Promise<AuthResponse> {
   const { data } = await http.post<AuthResponse>('/bind/claim', { username, password })
   return data
+}
+
+/** POST /auth/mod-code —— 签发一次性客户端模组授权码（支持临时与永久账号） */
+export async function issueModAuthCode(
+  modId = 'voxelmap',
+  ttlSeconds = 300,
+): Promise<ModAuthCodeResponse> {
+  const { data } = await http.post<ModAuthCodeResponse>('/auth/mod-code', {
+    mod_id: modId,
+    ttl_seconds: ttlSeconds,
+  })
+  return data
+}
+
+/** 解析并校验合法的本机回环回调端口（仅允许非特权端口 1024-65535） */
+export function parseModLoopbackPort(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !/^\d{4,5}$/.test(raw)) return null
+  const port = Number(raw)
+  return Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : null
+}
+
+/** 构造本机 127.0.0.1 临时回调地址（仅携带短时一次性授权码与防伪 state） */
+export function buildModLoopbackUrl(
+  port: number,
+  code: string,
+  state: string,
+  returnTo?: string,
+): string {
+  const params = new URLSearchParams({ code, state })
+  if (returnTo) {
+    params.set('return_to', returnTo)
+  }
+  return `http://127.0.0.1:${port}/callback?${params.toString()}`
 }

@@ -272,7 +272,10 @@ onMounted(async () => {
       <template #header>
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <span>账号信息</span>
-          <el-button type="primary" size="small" @click="openBindDialog">绑定新身份</el-button>
+          <el-space>
+            <el-button size="small" @click="router.push('/mod-auth')">地图模组授权码</el-button>
+            <el-button type="primary" size="small" @click="openBindDialog">绑定新身份</el-button>
+          </el-space>
         </div>
       </template>
       <div v-if="me">

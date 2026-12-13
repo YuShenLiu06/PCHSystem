@@ -4,6 +4,7 @@ from importlib.metadata import PackageNotFoundError, version as pkg_version
 
 from fastapi import FastAPI
 from sqlalchemy.exc import OperationalError, ProgrammingError
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.auth import router as auth_router, top_router
 from app.api.construction import router as construction_router
@@ -17,10 +18,12 @@ from app.api.parsing import router as parsing_router
 from app.api.players import router as players_router
 from app.api.scoring import router as scoring_router
 from app.api.sheets import router as sheets_router
+from app.api.worldmap import router as worldmap_router
 from app.core.config import get_settings
 from app.core.db import async_session_factory
 from app.core.web_probe import probe_web
 from app.services.admin_account_service import sync_admin_account
+from app.services.worldmap.service import scheduler as worldmap_scheduler
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +39,12 @@ async def _lifespan(app: FastAPI):
         except (OperationalError, ProgrammingError) as exc:
             # 首启未跑 alembic 等场景：记日志放行，不阻断 /healthz 与其余端点
             logger.error("admin account sync failed: %s", exc)
-    yield
+    if settings.map_data_root.strip():
+        worldmap_scheduler.start()
+    try:
+        yield
+    finally:
+        await worldmap_scheduler.stop()
 
 
 def _backend_version() -> str:
@@ -56,6 +64,8 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="HTCMC PCHSystem", version=_backend_version(), lifespan=_lifespan
     )
+    # 服务端全链路 HTTP GZip 压缩（JSON 元数据/清单/标点体积降 ~80%，兼容浏览器与客户端模组）
+    app.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=6)
 
     @app.get("/healthz", summary="健康检查（compose healthcheck）")
     async def healthz() -> dict[str, str]:
@@ -88,6 +98,7 @@ def create_app() -> FastAPI:
     app.include_router(players_router)
     app.include_router(construction_router)
     app.include_router(scoring_router)
+    app.include_router(worldmap_router)
     app.include_router(top_router)
     return app
 

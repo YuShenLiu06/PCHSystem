@@ -15,6 +15,7 @@ from app.core.jwt import decode_token
 from app.models.construction import ServerModSource
 from app.models.user import Player, WebAccount
 from app.repositories import player_repo, web_account_repo
+from app.services.admin_account_service import offline_player_uuid
 
 logger = logging.getLogger(__name__)
 _settings: Settings = get_settings()
@@ -345,6 +346,50 @@ async def get_current_account(
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer")
     token = authorization.removeprefix("Bearer ").strip()
     return await _account_from_jwt(session, token)
+
+
+async def get_map_sync_account(
+    authorization: str | None = Security(bearer_scheme),
+    session: AsyncSession = Depends(get_session),
+) -> WebAccount:
+    """全服地图同步写端点鉴权（worldmap 域专用，仅 Bearer JWT）。
+
+    遵守 RS-8 H-2（沿用 bearer_scheme，绝不静默降级到 service-token）：
+    1. 解析 WebAccount（sub=account_id，R-5 主锚）。
+    2. 执行 M1 归属复验并校验白名单。托管账号的合成管理玩家由 Web 凭据授权。
+    """
+    if authorization is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing authorization")
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing bearer")
+    token = authorization.removeprefix("Bearer ").strip()
+    account, active_uuid = await _account_and_active_uuid_from_jwt(session, token)
+    if active_uuid is None:
+        bound_player = await session.scalar(
+            select(Player.uuid).where(Player.web_account_id == account.id).limit(1)
+        )
+        if bound_player is not None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing active_uuid")
+        return account
+
+    player = await session.scalar(
+        select(Player).where(Player.uuid == active_uuid, Player.web_account_id == account.id)
+    )
+    if player is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "player not bound to account")
+    if player.whitelist_state == "removed":
+        settings = get_settings()
+        admin_username = settings.admin_username.strip()
+        if not (
+            settings.admin_account_configured
+            and account.username == admin_username
+            and account.role in ("owner", "admin")
+            and player.role == "owner"
+            and player.current_name == admin_username
+            and str(player.uuid) == offline_player_uuid(admin_username)
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "player removed")
+    return account
 
 
 async def get_active_uuid_optional(

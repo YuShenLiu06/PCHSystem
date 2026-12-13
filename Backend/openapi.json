@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HTCMC PCHSystem",
-    "version": "0.10.2"
+    "version": "0.11.0"
   },
   "paths": {
     "/healthz": {
@@ -147,6 +147,95 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/TokenExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenExchangeResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/auth/mod-code": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "签发一次性客户端模组授权码（Web JWT）",
+        "description": "为已登录的 Web 会话签发短期一次性模组授权码（如 ``PCH-XXXX-XXXX``）。\n\n用于两类场景：\n1. ``!!PCH login`` 或 ``/mod-auth`` 浏览器自动回跳到本机 ``127.0.0.1``；\n2. 跨设备/回环受限时在网页复制授权码，回到游戏模组粘贴授权。\n临时账号（仅 ``!!PCH login``、未设密码）与永久账号均可签发。",
+        "operationId": "post_mod_code_auth_mod_code_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModAuthCodeIssueRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModAuthCodeIssueResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/auth/mod-exchange": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "一次性客户端模组授权码兑换 JWT 对",
+        "description": "消费 ``/auth/mod-code`` 签发的一次性授权码，签发带 ``mod_id`` 的独立 JWT 对。",
+        "operationId": "post_mod_exchange_auth_mod_exchange_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModAuthCodeExchangeRequest"
               }
             }
           },
@@ -3484,6 +3573,1169 @@
         }
       }
     },
+    "/v1/map/worlds": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "全服地图维度概览与刷新状态",
+        "operationId": "get_worlds_overview_v1_map_worlds_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldsOverviewResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ]
+      }
+    },
+    "/v1/map/worlds/{dim_key}/tiles": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "列出指定缩放层的有效瓦片索引",
+        "operationId": "get_world_tiles_v1_map_worlds__dim_key__tiles_get",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          },
+          {
+            "name": "z",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 0,
+              "minimum": -4,
+              "default": 0,
+              "title": "Z"
+            }
+          },
+          {
+            "name": "since_rev",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Since Rev"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TileListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}.png": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "按 DB 磁盘索引读取瓦片（支持历史 Diff 还原、ETag 304 与无损 WebP 协商）",
+        "operationId": "get_tile_png_v1_map_worlds__dim_key__tiles__z___tx___ty__png_get",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          },
+          {
+            "name": "z",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Z"
+            }
+          },
+          {
+            "name": "tx",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Tx"
+            }
+          },
+          {
+            "name": "ty",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Ty"
+            }
+          },
+          {
+            "name": "version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "png",
+                    "webp"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Format"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/chunks/meta": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "查询视口内已点亮区块的贡献者归属（鼠标悬停提示）",
+        "operationId": "get_chunks_meta_v1_map_worlds__dim_key__chunks_meta_get",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          },
+          {
+            "name": "min_cx",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Min Cx"
+            }
+          },
+          {
+            "name": "max_cx",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Max Cx"
+            }
+          },
+          {
+            "name": "min_cz",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Min Cz"
+            }
+          },
+          {
+            "name": "max_cz",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Max Cz"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChunkMetaResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/versions": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "查询瓦片版本历史",
+        "operationId": "get_tile_versions_v1_map_worlds__dim_key__versions_get",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          },
+          {
+            "name": "z",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 0,
+                  "minimum": -4
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": 0,
+              "title": "Z"
+            }
+          },
+          {
+            "name": "tx",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Tx"
+            }
+          },
+          {
+            "name": "ty",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ty"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "default": 50,
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TileVersionListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}/rollback": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "回滚指定瓦片至历史版本（仅管理员）",
+        "operationId": "post_tile_rollback_v1_map_worlds__dim_key__tiles__z___tx___ty__rollback_post",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          },
+          {
+            "name": "z",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Z"
+            }
+          },
+          {
+            "name": "tx",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Tx"
+            }
+          },
+          {
+            "name": "ty",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Ty"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TileRollbackRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TileRollbackResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/sync/chunks": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "上报已探索点亮的区块（按最新时间戳覆盖归属并排队等待固定周期渲染）",
+        "operationId": "post_sync_chunks_v1_map_sync_chunks_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChunkSyncRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChunkSyncResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/sync/manifest": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "拉取增量清单（since_rev 后变更的 z0 瓦片索引 + 地标增量与墓碑）",
+        "operationId": "get_sync_manifest_v1_map_sync_manifest_get",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dimension_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "default": "minecraft:overworld",
+              "title": "Dimension Key"
+            }
+          },
+          {
+            "name": "since_rev",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0,
+              "title": "Since Rev"
+            }
+          },
+          {
+            "name": "waypoint_snapshot",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Waypoint Snapshot"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncManifestResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/waypoints": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "列出当前用户可见标点（含公共/共享与仅本人个人标点）",
+        "operationId": "get_waypoints_v1_map_waypoints_get",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dimension_key",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dimension Key"
+            }
+          },
+          {
+            "name": "visibility",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "all",
+                "public",
+                "personal",
+                "shared"
+              ],
+              "type": "string",
+              "default": "all",
+              "title": "Visibility"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 80
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaypointListResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "新增地图标点（可指定 public / personal / shared）",
+        "operationId": "post_waypoint_v1_map_waypoints_post",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaypointCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaypointItem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "标点编号已被使用"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/waypoints/{waypoint_id}": {
+      "patch": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "更新地图标点（personal 仅本人；public/shared 本人或管理员）",
+        "operationId": "patch_waypoint_v1_map_waypoints__waypoint_id__patch",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "waypoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Waypoint Id"
+            }
+          },
+          {
+            "name": "if-match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaypointUpdateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaypointItem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "标点内容版本冲突"
+          },
+          "428": {
+            "description": "缺少 If-Match 内容版本"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "软删除地图标点（生成 tombstones 供客户端增量移除）",
+        "operationId": "delete_waypoint_v1_map_waypoints__waypoint_id__delete",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "waypoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Waypoint Id"
+            }
+          },
+          {
+            "name": "if-match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "412": {
+            "description": "标点内容版本冲突"
+          },
+          "428": {
+            "description": "缺少 If-Match 内容版本"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/waypoints/{waypoint_id}/subscription": {
+      "put": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "订阅或取消订阅其他玩家的共享标点",
+        "operationId": "put_waypoint_subscription_v1_map_waypoints__waypoint_id__subscription_put",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "waypoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "title": "Waypoint Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaypointSubscriptionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaypointItem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/waypoints/sync": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "兼容旧模组批量创建标点并拉取增量",
+        "operationId": "post_waypoints_sync_v1_map_waypoints_sync_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WaypointSyncRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WaypointSyncResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/settings": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "查看固定周期刷新设置与最近渲染记录",
+        "operationId": "get_map_settings_v1_map_settings_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderSettingsResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ]
+      },
+      "patch": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "调整固定刷新间隔与开关（仅管理员）",
+        "operationId": "patch_map_settings_v1_map_settings_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorldMapSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldMapSettings"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/admin/render-now": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "立即从服务器存储地图执行一次按最新时间覆盖渲染（仅管理员）",
+        "operationId": "post_render_now_v1_map_admin_render_now_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenderNowRequest",
+                "default": {
+                  "force": false,
+                  "discover_from_world": false
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderRunBrief"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/admin/gc-now": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "立即按保留策略清理过期瓦片版本与零引用磁盘文件（仅管理员）",
+        "operationId": "post_gc_now_v1_map_admin_gc_now_post",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorldMapGcResponse"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
     "/me": {
       "get": {
         "tags": [
@@ -4145,6 +5397,233 @@
         ],
         "title": "Body_parse_batch_parsing_batch_post"
       },
+      "ChunkAttribution": {
+        "properties": {
+          "cx": {
+            "type": "integer",
+            "title": "Cx"
+          },
+          "cz": {
+            "type": "integer",
+            "title": "Cz"
+          },
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          },
+          "contributor_account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contributor Account Id"
+          },
+          "contributor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contributor Name"
+          },
+          "first_contributor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "First Contributor Name"
+          },
+          "first_lit_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "First Lit At"
+          },
+          "last_contributed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Last Contributed At"
+          },
+          "last_rendered_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Rendered At"
+          },
+          "dirty": {
+            "type": "boolean",
+            "title": "Dirty"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "tile_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tile Version"
+          },
+          "tile_file_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tile File Path"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cx",
+          "cz",
+          "tx",
+          "ty",
+          "first_lit_at",
+          "last_contributed_at",
+          "dirty",
+          "revision"
+        ],
+        "title": "ChunkAttribution"
+      },
+      "ChunkMetaResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ChunkAttribution"
+            },
+            "type": "array",
+            "title": "Chunks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "chunks"
+        ],
+        "title": "ChunkMetaResponse"
+      },
+      "ChunkReportItem": {
+        "properties": {
+          "cx": {
+            "type": "integer",
+            "maximum": 1875000.0,
+            "minimum": -1875000.0,
+            "title": "Cx"
+          },
+          "cz": {
+            "type": "integer",
+            "maximum": 1875000.0,
+            "minimum": -1875000.0,
+            "title": "Cz"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cx",
+          "cz"
+        ],
+        "title": "ChunkReportItem"
+      },
+      "ChunkSyncRequest": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key",
+            "default": "minecraft:overworld"
+          },
+          "chunks": {
+            "items": {
+              "$ref": "#/components/schemas/ChunkReportItem"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Chunks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chunks"
+        ],
+        "title": "ChunkSyncRequest"
+      },
+      "ChunkSyncResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "newly_lit": {
+            "type": "integer",
+            "title": "Newly Lit"
+          },
+          "updated_latest": {
+            "type": "integer",
+            "title": "Updated Latest"
+          },
+          "ignored_older": {
+            "type": "integer",
+            "title": "Ignored Older"
+          },
+          "head_revision": {
+            "type": "integer",
+            "title": "Head Revision"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "newly_lit",
+          "updated_latest",
+          "ignored_older",
+          "head_revision"
+        ],
+        "title": "ChunkSyncResponse"
+      },
       "ClaimBindRequest": {
         "properties": {
           "username": {
@@ -4577,6 +6056,89 @@
         ],
         "title": "DebitItem"
       },
+      "DimensionSummary": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "display_name": {
+            "type": "string",
+            "title": "Display Name"
+          },
+          "head_revision": {
+            "type": "integer",
+            "title": "Head Revision"
+          },
+          "lit_chunk_count": {
+            "type": "integer",
+            "title": "Lit Chunk Count"
+          },
+          "tile_count_z0": {
+            "type": "integer",
+            "title": "Tile Count Z0"
+          },
+          "min_cx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Cx"
+          },
+          "max_cx": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cx"
+          },
+          "min_cz": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Cz"
+          },
+          "max_cz": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Cz"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "display_name",
+          "head_revision",
+          "lit_chunk_count",
+          "tile_count_z0",
+          "updated_at"
+        ],
+        "title": "DimensionSummary"
+      },
       "DormantSource": {
         "properties": {
           "source_id": {
@@ -4706,6 +6268,76 @@
         ],
         "title": "MeResponse",
         "description": "当前身份响应（升级为 account + players + active_uuid）。\n\nactive_uuid 可空：player-less 托管管理账号（ADMIN_* env）无会话来源\nUUID（issue #74）。"
+      },
+      "ModAuthCodeExchangeRequest": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 4,
+            "title": "Code"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code"
+        ],
+        "title": "ModAuthCodeExchangeRequest",
+        "description": "客户端模组提交一次性授权码换取 JWT 对。"
+      },
+      "ModAuthCodeIssueRequest": {
+        "properties": {
+          "mod_id": {
+            "type": "string",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9._-]+$",
+            "title": "Mod Id",
+            "description": "模组标识（写入 JWT extra claim，如 voxelmap）",
+            "default": "voxelmap"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "maximum": 600.0,
+            "minimum": 30.0,
+            "title": "Ttl Seconds",
+            "description": "授权码有效期（秒），默认 300s，浏览器自动回跳可传 60~120s",
+            "default": 300
+          }
+        },
+        "type": "object",
+        "title": "ModAuthCodeIssueRequest",
+        "description": "签发一次性客户端模组授权码请求。"
+      },
+      "ModAuthCodeIssueResponse": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "mod_id": {
+            "type": "string",
+            "title": "Mod Id"
+          },
+          "expires_in": {
+            "type": "integer",
+            "title": "Expires In"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Expires At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "mod_id",
+          "expires_in",
+          "expires_at"
+        ],
+        "title": "ModAuthCodeIssueResponse",
+        "description": "一次性客户端模组授权码响应。"
       },
       "MyAccountResponse": {
         "properties": {
@@ -5396,6 +7028,165 @@
           "password"
         ],
         "title": "RegisterRequest"
+      },
+      "RenderNowRequest": {
+        "properties": {
+          "dimension_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dimension Key"
+          },
+          "force": {
+            "type": "boolean",
+            "title": "Force",
+            "default": false
+          },
+          "discover_from_world": {
+            "type": "boolean",
+            "title": "Discover From World",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "RenderNowRequest"
+      },
+      "RenderRunBrief": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "trigger_reason": {
+            "type": "string",
+            "enum": [
+              "scheduled",
+              "manual"
+            ],
+            "title": "Trigger Reason"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "triggered_by_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Triggered By Name"
+          },
+          "chunks_processed": {
+            "type": "integer",
+            "title": "Chunks Processed"
+          },
+          "tiles_updated": {
+            "type": "integer",
+            "title": "Tiles Updated"
+          },
+          "new_versions_created": {
+            "type": "integer",
+            "title": "New Versions Created"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "trigger_reason",
+          "status",
+          "chunks_processed",
+          "tiles_updated",
+          "new_versions_created",
+          "started_at"
+        ],
+        "title": "RenderRunBrief"
+      },
+      "RenderSettingsResponse": {
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/WorldMapSettings"
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/RenderRunBrief"
+            },
+            "type": "array",
+            "title": "Recent Runs"
+          },
+          "next_scheduled_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled At"
+          },
+          "world_source_configured": {
+            "type": "boolean",
+            "title": "World Source Configured"
+          },
+          "map_data_configured": {
+            "type": "boolean",
+            "title": "Map Data Configured"
+          },
+          "storage_stats": {
+            "$ref": "#/components/schemas/WorldMapStorageStats"
+          }
+        },
+        "type": "object",
+        "required": [
+          "settings",
+          "recent_runs",
+          "world_source_configured",
+          "map_data_configured"
+        ],
+        "title": "RenderSettingsResponse"
       },
       "ReportEventItem": {
         "properties": {
@@ -6730,6 +8521,407 @@
         "title": "SwitchRequest",
         "description": "``POST /me/switch`` body：切换到指定 sheet（leave 旧活跃 + join 新 sheet 同事务）。\n\n与 ``/me/join`` 的区别：``enforce_single_construction=True`` 且已活跃加入他 sheet 时，\n``/me/join`` 抛 409（要求玩家显式选择），``/me/switch`` 自动切换。"
       },
+      "SyncManifestResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "head_revision": {
+            "type": "integer",
+            "title": "Head Revision"
+          },
+          "changed_tiles": {
+            "items": {
+              "$ref": "#/components/schemas/TileEntry"
+            },
+            "type": "array",
+            "title": "Changed Tiles"
+          },
+          "changed_waypoints": {
+            "items": {
+              "$ref": "#/components/schemas/WaypointItem"
+            },
+            "type": "array",
+            "title": "Changed Waypoints"
+          },
+          "waypoint_snapshot": {
+            "type": "boolean",
+            "title": "Waypoint Snapshot",
+            "default": false
+          },
+          "waypoint_publication": {
+            "type": "boolean",
+            "title": "Waypoint Publication",
+            "default": true
+          },
+          "waypoint_writes_enabled": {
+            "type": "boolean",
+            "title": "Waypoint Writes Enabled"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "head_revision",
+          "changed_tiles",
+          "changed_waypoints",
+          "waypoint_writes_enabled"
+        ],
+        "title": "SyncManifestResponse"
+      },
+      "TileEntry": {
+        "properties": {
+          "z": {
+            "type": "integer",
+            "title": "Z"
+          },
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          },
+          "file_path": {
+            "type": "string",
+            "title": "File Path"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "version_no": {
+            "type": "integer",
+            "title": "Version No"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "lit_chunk_count": {
+            "type": "integer",
+            "title": "Lit Chunk Count"
+          },
+          "last_contributor_account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Contributor Account Id"
+          },
+          "last_contributor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Contributor Name"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "z",
+          "tx",
+          "ty",
+          "file_path",
+          "content_hash",
+          "version_no",
+          "revision",
+          "lit_chunk_count",
+          "updated_at"
+        ],
+        "title": "TileEntry"
+      },
+      "TileListResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "z": {
+            "type": "integer",
+            "title": "Z"
+          },
+          "head_revision": {
+            "type": "integer",
+            "title": "Head Revision"
+          },
+          "tiles": {
+            "items": {
+              "$ref": "#/components/schemas/TileEntry"
+            },
+            "type": "array",
+            "title": "Tiles"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "z",
+          "head_revision",
+          "tiles"
+        ],
+        "title": "TileListResponse"
+      },
+      "TileRollbackRequest": {
+        "properties": {
+          "target_version_no": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Target Version No"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "required": [
+          "target_version_no"
+        ],
+        "title": "TileRollbackRequest"
+      },
+      "TileRollbackResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "z": {
+            "type": "integer",
+            "title": "Z"
+          },
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          },
+          "new_version_no": {
+            "type": "integer",
+            "title": "New Version No"
+          },
+          "rolled_back_to_version_no": {
+            "type": "integer",
+            "title": "Rolled Back To Version No"
+          },
+          "file_path": {
+            "type": "string",
+            "title": "File Path"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "z",
+          "tx",
+          "ty",
+          "new_version_no",
+          "rolled_back_to_version_no",
+          "file_path",
+          "content_hash"
+        ],
+        "title": "TileRollbackResponse"
+      },
+      "TileVersionEntry": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "z": {
+            "type": "integer",
+            "title": "Z"
+          },
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          },
+          "version_no": {
+            "type": "integer",
+            "title": "Version No"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "file_path": {
+            "type": "string",
+            "title": "File Path"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "storage_kind": {
+            "type": "string",
+            "enum": [
+              "full",
+              "reverse_delta"
+            ],
+            "title": "Storage Kind",
+            "default": "full"
+          },
+          "changed_pixels": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Changed Pixels"
+          },
+          "file_size_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Size Bytes"
+          },
+          "lit_chunk_count": {
+            "type": "integer",
+            "title": "Lit Chunk Count"
+          },
+          "contributor_account_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contributor Account Id"
+          },
+          "contributor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contributor Name"
+          },
+          "trigger_reason": {
+            "type": "string",
+            "enum": [
+              "scheduled",
+              "manual",
+              "client_sync",
+              "rollback"
+            ],
+            "title": "Trigger Reason"
+          },
+          "source_timestamp": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Source Timestamp"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "is_current": {
+            "type": "boolean",
+            "title": "Is Current"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "dimension_key",
+          "z",
+          "tx",
+          "ty",
+          "version_no",
+          "revision",
+          "file_path",
+          "content_hash",
+          "lit_chunk_count",
+          "trigger_reason",
+          "source_timestamp",
+          "created_at",
+          "is_current"
+        ],
+        "title": "TileVersionEntry"
+      },
+      "TileVersionListResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "versions": {
+            "items": {
+              "$ref": "#/components/schemas/TileVersionEntry"
+            },
+            "type": "array",
+            "title": "Versions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "versions"
+        ],
+        "title": "TileVersionListResponse"
+      },
       "TokenExchangeRequest": {
         "properties": {
           "token": {
@@ -6890,6 +9082,785 @@
           "type"
         ],
         "title": "ValidationError"
+      },
+      "WaypointCreateRequest": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key",
+            "default": "minecraft:overworld"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public",
+              "personal",
+              "shared"
+            ],
+            "title": "Visibility",
+            "default": "personal"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "x": {
+            "type": "integer",
+            "maximum": 30000000.0,
+            "minimum": -30000000.0,
+            "title": "X"
+          },
+          "y": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 4096.0,
+                "minimum": -2048.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Y"
+          },
+          "z": {
+            "type": "integer",
+            "maximum": 30000000.0,
+            "minimum": -30000000.0,
+            "title": "Z"
+          },
+          "color": {
+            "type": "string",
+            "title": "Color",
+            "default": "#4ade80"
+          },
+          "icon": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Icon",
+            "default": "pin"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "x",
+          "z"
+        ],
+        "title": "WaypointCreateRequest"
+      },
+      "WaypointItem": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "owner_account_id": {
+            "type": "integer",
+            "title": "Owner Account Id"
+          },
+          "owner_name": {
+            "type": "string",
+            "title": "Owner Name"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public",
+              "personal",
+              "shared"
+            ],
+            "title": "Visibility"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "x": {
+            "type": "integer",
+            "title": "X"
+          },
+          "y": {
+            "type": "integer",
+            "title": "Y"
+          },
+          "z": {
+            "type": "integer",
+            "title": "Z"
+          },
+          "color": {
+            "type": "string",
+            "title": "Color"
+          },
+          "icon": {
+            "type": "string",
+            "title": "Icon"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "content_hash": {
+            "type": "string",
+            "title": "Content Hash"
+          },
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "is_mine": {
+            "type": "boolean",
+            "title": "Is Mine"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "is_subscribed": {
+            "type": "boolean",
+            "title": "Is Subscribed",
+            "default": false
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "dimension_key",
+          "owner_account_id",
+          "owner_name",
+          "visibility",
+          "name",
+          "x",
+          "y",
+          "z",
+          "color",
+          "icon",
+          "content_hash",
+          "revision",
+          "is_mine",
+          "can_edit",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "WaypointItem"
+      },
+      "WaypointListResponse": {
+        "properties": {
+          "waypoints": {
+            "items": {
+              "$ref": "#/components/schemas/WaypointItem"
+            },
+            "type": "array",
+            "title": "Waypoints"
+          }
+        },
+        "type": "object",
+        "required": [
+          "waypoints"
+        ],
+        "title": "WaypointListResponse"
+      },
+      "WaypointSubscriptionRequest": {
+        "properties": {
+          "subscribed": {
+            "type": "boolean",
+            "title": "Subscribed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "subscribed"
+        ],
+        "title": "WaypointSubscriptionRequest"
+      },
+      "WaypointSyncRequest": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key",
+            "default": "minecraft:overworld"
+          },
+          "since_rev": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Since Rev",
+            "default": 0
+          },
+          "upserts": {
+            "items": {
+              "$ref": "#/components/schemas/WaypointSyncUpsertItem"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Upserts"
+          },
+          "delete_ids": {
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Delete Ids"
+          }
+        },
+        "type": "object",
+        "title": "WaypointSyncRequest"
+      },
+      "WaypointSyncResponse": {
+        "properties": {
+          "dimension_key": {
+            "type": "string",
+            "title": "Dimension Key"
+          },
+          "head_revision": {
+            "type": "integer",
+            "title": "Head Revision"
+          },
+          "upserted": {
+            "type": "integer",
+            "title": "Upserted"
+          },
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted"
+          },
+          "remote_changes": {
+            "items": {
+              "$ref": "#/components/schemas/WaypointItem"
+            },
+            "type": "array",
+            "title": "Remote Changes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimension_key",
+          "head_revision",
+          "upserted",
+          "deleted",
+          "remote_changes"
+        ],
+        "title": "WaypointSyncResponse"
+      },
+      "WaypointSyncUpsertItem": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Id"
+          },
+          "visibility": {
+            "type": "string",
+            "enum": [
+              "public",
+              "personal",
+              "shared"
+            ],
+            "title": "Visibility",
+            "default": "public"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "x": {
+            "type": "integer",
+            "maximum": 30000000.0,
+            "minimum": -30000000.0,
+            "title": "X"
+          },
+          "y": {
+            "type": "integer",
+            "maximum": 4096.0,
+            "minimum": -2048.0,
+            "title": "Y",
+            "default": 64
+          },
+          "z": {
+            "type": "integer",
+            "maximum": 30000000.0,
+            "minimum": -30000000.0,
+            "title": "Z"
+          },
+          "color": {
+            "type": "string",
+            "title": "Color",
+            "default": "#4ade80"
+          },
+          "icon": {
+            "type": "string",
+            "maxLength": 32,
+            "minLength": 1,
+            "title": "Icon",
+            "default": "pin"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "x",
+          "z"
+        ],
+        "title": "WaypointSyncUpsertItem"
+      },
+      "WaypointUpdateRequest": {
+        "properties": {
+          "visibility": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "public",
+                  "personal",
+                  "shared"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visibility"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 80,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "x": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 30000000.0,
+                "minimum": -30000000.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "X"
+          },
+          "y": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 4096.0,
+                "minimum": -2048.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Y"
+          },
+          "z": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 30000000.0,
+                "minimum": -30000000.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Z"
+          },
+          "color": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Color"
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Icon"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 300
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          }
+        },
+        "type": "object",
+        "title": "WaypointUpdateRequest"
+      },
+      "WorldMapGcResponse": {
+        "properties": {
+          "versions_pruned": {
+            "type": "integer",
+            "title": "Versions Pruned"
+          },
+          "files_deleted": {
+            "type": "integer",
+            "title": "Files Deleted"
+          },
+          "bytes_freed": {
+            "type": "integer",
+            "title": "Bytes Freed"
+          },
+          "tmp_files_cleaned": {
+            "type": "integer",
+            "title": "Tmp Files Cleaned"
+          }
+        },
+        "type": "object",
+        "required": [
+          "versions_pruned",
+          "files_deleted",
+          "bytes_freed",
+          "tmp_files_cleaned"
+        ],
+        "title": "WorldMapGcResponse"
+      },
+      "WorldMapSettings": {
+        "properties": {
+          "sync_enabled": {
+            "type": "boolean",
+            "title": "Sync Enabled",
+            "default": true
+          },
+          "auto_render_enabled": {
+            "type": "boolean",
+            "title": "Auto Render Enabled",
+            "default": true
+          },
+          "refresh_interval_seconds": {
+            "type": "integer",
+            "maximum": 86400.0,
+            "minimum": 10.0,
+            "title": "Refresh Interval Seconds",
+            "default": 300
+          },
+          "max_chunks_per_sync": {
+            "type": "integer",
+            "maximum": 16384.0,
+            "minimum": 16.0,
+            "title": "Max Chunks Per Sync",
+            "default": 2048
+          },
+          "enable_pixel_delta": {
+            "type": "boolean",
+            "title": "Enable Pixel Delta",
+            "default": true
+          },
+          "version_retention_count": {
+            "type": "integer",
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Version Retention Count",
+            "default": 20
+          },
+          "version_retention_days": {
+            "type": "integer",
+            "maximum": 3650.0,
+            "minimum": 1.0,
+            "title": "Version Retention Days",
+            "default": 30
+          },
+          "gc_interval_hours": {
+            "type": "integer",
+            "maximum": 720.0,
+            "minimum": 1.0,
+            "title": "Gc Interval Hours",
+            "default": 24
+          }
+        },
+        "type": "object",
+        "title": "WorldMapSettings"
+      },
+      "WorldMapSettingsUpdate": {
+        "properties": {
+          "sync_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sync Enabled"
+          },
+          "auto_render_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Render Enabled"
+          },
+          "refresh_interval_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 86400.0,
+                "minimum": 10.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refresh Interval Seconds"
+          },
+          "max_chunks_per_sync": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 16384.0,
+                "minimum": 16.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Chunks Per Sync"
+          },
+          "enable_pixel_delta": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Enable Pixel Delta"
+          },
+          "version_retention_count": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 500.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Retention Count"
+          },
+          "version_retention_days": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 3650.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Retention Days"
+          },
+          "gc_interval_hours": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 720.0,
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Gc Interval Hours"
+          }
+        },
+        "type": "object",
+        "title": "WorldMapSettingsUpdate"
+      },
+      "WorldMapStorageStats": {
+        "properties": {
+          "total_versions": {
+            "type": "integer",
+            "title": "Total Versions",
+            "default": 0
+          },
+          "full_versions": {
+            "type": "integer",
+            "title": "Full Versions",
+            "default": 0
+          },
+          "delta_versions": {
+            "type": "integer",
+            "title": "Delta Versions",
+            "default": 0
+          },
+          "total_bytes": {
+            "type": "integer",
+            "title": "Total Bytes",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "title": "WorldMapStorageStats"
+      },
+      "WorldsOverviewResponse": {
+        "properties": {
+          "dimensions": {
+            "items": {
+              "$ref": "#/components/schemas/DimensionSummary"
+            },
+            "type": "array",
+            "title": "Dimensions"
+          },
+          "world_source_configured": {
+            "type": "boolean",
+            "title": "World Source Configured"
+          },
+          "map_data_configured": {
+            "type": "boolean",
+            "title": "Map Data Configured"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/WorldMapSettings"
+          },
+          "last_render_run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RenderRunBrief"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "next_scheduled_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "dimensions",
+          "world_source_configured",
+          "map_data_configured",
+          "settings"
+        ],
+        "title": "WorldsOverviewResponse"
       },
       "app__schemas__auth__PlayerBrief": {
         "properties": {

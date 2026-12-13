@@ -12,7 +12,14 @@ const showShell = computed(() => route.path !== '/auth')
 <template>
   <a class="pch-skip-link" href="#main">跳到主内容</a>
   <AppHeader v-if="showShell" />
-  <main id="main" class="pch-main" :class="{ 'pch-main--narrow': route.meta.narrow }">
+  <main
+    id="main"
+    class="pch-main"
+    :class="{
+      'pch-main--narrow': route.meta.narrow,
+      'pch-main--fullbleed': route.meta.fullBleed,
+    }"
+  >
     <RouterView />
   </main>
 </template>

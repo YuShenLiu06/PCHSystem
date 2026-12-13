@@ -59,11 +59,15 @@ def create_refresh_token(
     account_id: int,
     role: str,
     active_uuid: Optional[uuid.UUID] = None,
+    *,
+    extra_claims: Optional[dict] = None,
 ) -> tuple[str, str]:
     """签发 refresh token，返回 (token, jti)。"""
     extra = {}
     if active_uuid is not None:
         extra["active_uuid"] = str(active_uuid)
+    if extra_claims:
+        extra.update(extra_claims)
     return _create(
         str(account_id), role, _settings.jwt_refresh_ttl_seconds, "refresh", extra
     )

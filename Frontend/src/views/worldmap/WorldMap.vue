@@ -1,0 +1,1548 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { isAxiosError } from 'axios'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import {
+  createWaypoint,
+  deleteWaypoint,
+  getChunksMeta,
+  getMapSettings,
+  getWorldsOverview,
+  listTileVersions,
+  listWaypoints,
+  listWorldTiles,
+  rollbackTileVersion,
+  triggerGcNow,
+  triggerRenderNow,
+  updateMapSettings,
+  updateWaypoint,
+  updateWaypointSubscription,
+  type ChunkAttribution,
+  type DimensionSummary,
+  type RenderRunBrief,
+  type TileEntry,
+  type TileVersionEntry,
+  type WaypointItem,
+  type WaypointVisibility,
+  type WorldMapStorageStats,
+  type WorldsOverview,
+} from '../../api/worldmap'
+import MapCanvas from '../../components/worldmap/MapCanvas.vue'
+import { useAuthStore } from '../../stores/auth'
+import { extractApiError } from '../../utils/error'
+import {
+  chunkKey,
+  formatMapTime,
+  selectPyramidZoom,
+  triggerReasonLabel,
+  visibilityLabel,
+  type MapCamera,
+  type MapDetailLevel,
+  type PyramidZoom,
+} from '../../utils/worldmapCoords'
+
+const auth = useAuthStore()
+const isAdmin = computed(
+  () => auth.account?.role === 'admin' || auth.account?.role === 'owner',
+)
+
+const loading = ref(false)
+const overview = ref<WorldsOverview | null>(null)
+const currentDim = ref('minecraft:overworld')
+const tilesByZoom = ref<Record<number, TileEntry[]>>({})
+const chunkMetaMap = ref<Map<string, ChunkAttribution>>(new Map())
+const waypoints = ref<WaypointItem[]>([])
+const versions = ref<TileVersionEntry[]>([])
+const recentRuns = ref<RenderRunBrief[]>([])
+
+const sidebarTab = ref<'waypoints' | 'versions'>('waypoints')
+const showSidebar = ref(true)
+const showChunkGrid = ref(true)
+const pickCoordMode = ref(false)
+const visibilityFilter = ref<'all' | 'subscribed' | WaypointVisibility>('all')
+const searchQuery = ref('')
+const previewVersion = ref<TileVersionEntry | null>(null)
+const updatingSubscriptions = reactive(new Set<string>())
+
+const camera = ref<MapCamera>({ centerX: 0, centerZ: 0, pxPerBlock: 2 })
+const lastViewport = ref<{
+  min_cx: number
+  max_cx: number
+  min_cz: number
+  max_cz: number
+  z: PyramidZoom
+  detailLevel: MapDetailLevel
+} | null>(null)
+const loadedZoomLevels = new Set<string>()
+
+// 标点弹窗表单
+const wpDialogOpen = ref(false)
+const editingWaypoint = ref<WaypointItem | null>(null)
+const refreshWaypointHeight = ref(false)
+const wpSaving = ref(false)
+const waypointConflict = ref(false)
+const wpForm = reactive<{
+  name: string
+  visibility: WaypointVisibility
+  x: number
+  z: number
+  color: string
+  icon: string
+  description: string
+}>({
+  name: '',
+  visibility: 'personal',
+  x: 0,
+  z: 0,
+  color: '#4ade80',
+  icon: 'pin',
+  description: '',
+})
+
+const latestEditableWaypoint = computed(() => waypoints.value.find(
+  (point) => point.id === editingWaypoint.value?.id && point.can_edit &&
+    point.content_hash !== editingWaypoint.value.content_hash,
+))
+
+const waypointUsesSurface = computed(() =>
+  !editingWaypoint.value || refreshWaypointHeight.value ||
+  wpForm.x !== editingWaypoint.value.x || wpForm.z !== editingWaypoint.value.z,
+)
+
+const COLOR_PRESETS = ['#4ade80', '#38bdf8', '#facc15', '#dc5b4a', '#c084fc', '#f97316']
+const WAYPOINT_ICONS = {
+  pin: '默认', point: '圆点', apple: '苹果', axe: '斧头', boat: '船', camera: '相机',
+  carrot: '胡萝卜', chicken: '鸡', cloud: '云', diamond: '钻石', fire: '火', fish: '鱼',
+  flower: '花', gear: '齿轮', heart: '爱心', hoe: '锄头', house: '房子', key: '钥匙',
+  like: '喜欢', minecart: '矿车', mushroom: '蘑菇', person: '人物', pickaxe: '镐子',
+  record: '唱片', science: '科学', shovel: '铲子', skull: '骷髅', star: '星星',
+  steak: '牛排', temple: '神庙', tree: '树', wheat: '小麦',
+}
+
+// 管理员定时覆盖与渲染设置弹窗
+const settingsDialogOpen = ref(false)
+const renderingNow = ref(false)
+const runningGc = ref(false)
+const savingSettings = ref(false)
+const storageStats = ref<WorldMapStorageStats | null>(null)
+const renderOpts = reactive({
+  force: false,
+  discoverFromWorld: false,
+})
+const settingsForm = reactive({
+  sync_enabled: true,
+  auto_render_enabled: true,
+  refresh_interval_seconds: 300,
+  max_chunks_per_sync: 2048,
+  enable_pixel_delta: true,
+  version_retention_count: 20,
+  version_retention_days: 30,
+  gc_interval_hours: 24,
+})
+
+function formatBytes(bytes: number | null | undefined): string {
+  if (bytes == null || bytes < 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+const currentDimSummary = computed<DimensionSummary | null>(() => {
+  return (
+    overview.value?.dimensions.find((d) => d.dimension_key === currentDim.value) ??
+    overview.value?.dimensions[0] ??
+    null
+  )
+})
+
+const visibleWaypoints = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase()
+  return waypoints.value.filter((w) => {
+    const filter = visibilityFilter.value
+    if (filter === 'subscribed' ? !w.is_subscribed : filter !== 'all' && w.visibility !== filter) {
+      return false
+    }
+    if (q) {
+      const hay = `${w.name} ${w.owner_name} ${w.description ?? ''}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+
+const waypointCounts = computed(() => {
+  let pub = 0
+  let priv = 0
+  let shared = 0
+  let subscribed = 0
+  for (const w of waypoints.value) {
+    if (w.visibility === 'public') pub++
+    else if (w.visibility === 'personal') priv++
+    else shared++
+    if (w.is_subscribed) subscribed++
+  }
+  return { all: waypoints.value.length, public: pub, personal: priv, shared, subscribed }
+})
+
+function centerCameraOnDimension(dim: DimensionSummary | null): void {
+  if (
+    dim &&
+    dim.min_cx !== null &&
+    dim.max_cx !== null &&
+    dim.min_cz !== null &&
+    dim.max_cz !== null
+  ) {
+    const cxMid = (dim.min_cx + dim.max_cx + 1) / 2
+    const czMid = (dim.min_cz + dim.max_cz + 1) / 2
+    camera.value = { centerX: cxMid * 16, centerZ: czMid * 16, pxPerBlock: 2 }
+  } else {
+    camera.value = { centerX: 0, centerZ: 0, pxPerBlock: 2 }
+  }
+}
+
+/** 按需懒加载指定缩放层的瓦片索引（避免首屏全量拉 5 层） */
+async function ensureZoomLevelIndexed(dimKey: string, z: PyramidZoom, force = false): Promise<void> {
+  const token = `${dimKey}:${z}`
+  if (!force && loadedZoomLevels.has(token)) return
+  loadedZoomLevels.add(token)
+  try {
+    const res = await listWorldTiles(dimKey, z)
+    if (dimKey !== currentDim.value) return
+    tilesByZoom.value = { ...tilesByZoom.value, [z]: res.tiles }
+  } catch {
+    loadedZoomLevels.delete(token)
+  }
+}
+
+async function loadTilesForDimension(dimKey: string): Promise<void> {
+  loadedZoomLevels.clear()
+  tilesByZoom.value = {}
+  const activeZ = selectPyramidZoom(camera.value.pxPerBlock)
+  await ensureZoomLevelIndexed(dimKey, activeZ, true)
+}
+
+async function loadWaypointsForDimension(dimKey: string): Promise<void> {
+  const points = await listWaypoints({ dimension_key: dimKey, visibility: 'all' })
+  if (currentDim.value === dimKey) waypoints.value = points
+}
+
+async function loadVersionsForDimension(dimKey: string): Promise<void> {
+  versions.value = await listTileVersions(dimKey, { z: 0, limit: 50 })
+}
+
+async function loadViewportChunks(): Promise<void> {
+  const bounds = lastViewport.value
+  if (!bounds) return
+  // 远景（tile / overview LOD）不发逐区块查询，直接复用当前层瓦片索引，省流量与 DB 压力
+  if (bounds.detailLevel !== 'chunk') return
+  try {
+    const list = await getChunksMeta(currentDim.value, {
+      min_cx: bounds.min_cx,
+      max_cx: bounds.max_cx,
+      min_cz: bounds.min_cz,
+      max_cz: bounds.max_cz,
+    })
+    const next = new Map<string, ChunkAttribution>()
+    for (const c of list) {
+      next.set(chunkKey(c.cx, c.cz), c)
+    }
+    chunkMetaMap.value = next
+  } catch {
+    // 静默忽略瞬时视口拉取失败
+  }
+}
+
+async function loadAll(recenter = false): Promise<void> {
+  loading.value = true
+  try {
+    const ov = await getWorldsOverview()
+    overview.value = ov
+    settingsForm.sync_enabled = ov.settings.sync_enabled
+    settingsForm.auto_render_enabled = ov.settings.auto_render_enabled
+    settingsForm.refresh_interval_seconds = ov.settings.refresh_interval_seconds
+    settingsForm.max_chunks_per_sync = ov.settings.max_chunks_per_sync
+    settingsForm.enable_pixel_delta = ov.settings.enable_pixel_delta
+    settingsForm.version_retention_count = ov.settings.version_retention_count
+    settingsForm.version_retention_days = ov.settings.version_retention_days
+    settingsForm.gc_interval_hours = ov.settings.gc_interval_hours
+
+    if (
+      ov.dimensions.length > 0 &&
+      !ov.dimensions.some((d) => d.dimension_key === currentDim.value)
+    ) {
+      currentDim.value = ov.dimensions[0].dimension_key
+    }
+
+    await Promise.all([
+      loadTilesForDimension(currentDim.value),
+      loadWaypointsForDimension(currentDim.value),
+      loadVersionsForDimension(currentDim.value),
+    ])
+    if (recenter) {
+      centerCameraOnDimension(currentDimSummary.value)
+    }
+    await loadViewportChunks()
+  } catch {
+    ElMessage.error('加载全服地图数据失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function onViewportChange(bounds: {
+  min_cx: number
+  max_cx: number
+  min_cz: number
+  max_cz: number
+  z: PyramidZoom
+  detailLevel: MapDetailLevel
+}): void {
+  lastViewport.value = bounds
+  void ensureZoomLevelIndexed(currentDim.value, bounds.z)
+  if (bounds.detailLevel === 'chunk') {
+    void loadViewportChunks()
+  }
+}
+
+function openCreateWaypoint(coord?: { x: number; z: number }): void {
+  editingWaypoint.value = null
+  waypointConflict.value = false
+  refreshWaypointHeight.value = false
+  wpForm.name = ''
+  const filter = visibilityFilter.value
+  wpForm.visibility = filter === 'public' || filter === 'shared' ? filter : 'personal'
+  wpForm.x = coord ? coord.x : Math.round(camera.value.centerX)
+  wpForm.z = coord ? coord.z : Math.round(camera.value.centerZ)
+  wpForm.color = wpForm.visibility === 'personal' ? '#dc5b4a' : '#4ade80'
+  wpForm.icon = 'pin'
+  wpForm.description = ''
+  pickCoordMode.value = false
+  wpDialogOpen.value = true
+}
+
+function openEditWaypoint(wp: WaypointItem): void {
+  editingWaypoint.value = wp
+  waypointConflict.value = false
+  refreshWaypointHeight.value = false
+  wpForm.name = wp.name
+  wpForm.visibility = wp.visibility
+  wpForm.x = wp.x
+  wpForm.z = wp.z
+  wpForm.color = wp.color
+  wpForm.icon = wp.icon
+  wpForm.description = wp.description ?? ''
+  wpDialogOpen.value = true
+}
+
+function saveConflictAsPersonal(): void {
+  editingWaypoint.value = null
+  waypointConflict.value = false
+  wpForm.visibility = 'personal'
+}
+
+async function refreshWaypointsAfterConflict(): Promise<void> {
+  await loadWaypointsForDimension(currentDim.value).catch(() => {
+    ElMessage.warning('暂时无法加载云端最新版')
+  })
+}
+
+async function submitWaypoint(): Promise<void> {
+  if (waypointConflict.value) return
+  if (!wpForm.name.trim()) {
+    ElMessage.warning('请填写标点名称')
+    return
+  }
+  wpSaving.value = true
+  try {
+    const fields = {
+      name: wpForm.name.trim(),
+      visibility: wpForm.visibility,
+      color: wpForm.color,
+      icon: wpForm.icon.trim() || 'pin',
+      description: wpForm.description.trim() || null,
+    }
+    const editing = editingWaypoint.value
+    if (editing) {
+      await updateWaypoint(editing.id, {
+        ...fields,
+        ...(waypointUsesSurface.value ? { x: wpForm.x, z: wpForm.z, y: null } : {}),
+      }, editing.content_hash)
+      ElMessage.success('标点已更新')
+    } else {
+      await createWaypoint({
+        ...fields,
+        dimension_key: currentDim.value,
+        x: wpForm.x,
+        z: wpForm.z,
+      })
+      ElMessage.success('标点已创建')
+    }
+    wpDialogOpen.value = false
+    await loadWaypointsForDimension(currentDim.value)
+  } catch (error) {
+    const status = isAxiosError(error) ? error.response?.status : undefined
+    if (editingWaypoint.value && (status === 412 || status === 404)) {
+      waypointConflict.value = true
+      await refreshWaypointsAfterConflict()
+    } else {
+      const detail = status === 409 ? extractApiError(error) : undefined
+      ElMessage.error(typeof detail === 'string' ? detail : '保存标点失败')
+    }
+  } finally {
+    wpSaving.value = false
+  }
+}
+
+async function toggleWaypointSubscription(wp: WaypointItem): Promise<void> {
+  updatingSubscriptions.add(wp.id)
+  try {
+    const updated = await updateWaypointSubscription(wp.id, !wp.is_subscribed)
+    waypoints.value = waypoints.value.map((item) => item.id === updated.id ? updated : item)
+  } catch {
+    ElMessage.error('无法更新订阅，请刷新标点后重试')
+  } finally {
+    updatingSubscriptions.delete(wp.id)
+  }
+}
+
+async function toggleWaypointPublicPersonal(wp: WaypointItem): Promise<void> {
+  const nextVis: WaypointVisibility = wp.visibility === 'public' ? 'personal' : 'public'
+  try {
+    await updateWaypoint(wp.id, { visibility: nextVis }, wp.content_hash)
+    ElMessage.success(`已切换为「${visibilityLabel(nextVis)}」标点`)
+    await loadWaypointsForDimension(currentDim.value)
+  } catch (error) {
+    if (isAxiosError(error) && [404, 412].includes(error.response?.status ?? 0)) {
+      ElMessage.warning('标点已变化，请查看云端最新版')
+      await refreshWaypointsAfterConflict()
+    } else {
+      ElMessage.error('切换标点可见范围失败')
+    }
+  }
+}
+
+async function confirmDeleteWaypoint(wp: WaypointItem): Promise<void> {
+  try {
+    await ElMessageBox.confirm(`确认删除标点「${wp.name}」吗？`, '删除标点', {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await deleteWaypoint(wp.id, wp.content_hash)
+    ElMessage.success('标点已删除')
+    await loadWaypointsForDimension(currentDim.value)
+  } catch (error) {
+    if (isAxiosError(error) && [404, 412].includes(error.response?.status ?? 0)) {
+      ElMessage.warning('标点已变化，请查看云端最新版')
+      await refreshWaypointsAfterConflict()
+    } else {
+      ElMessage.error('删除标点失败')
+    }
+  }
+}
+
+function flyToWaypoint(wp: WaypointItem): void {
+  camera.value = {
+    centerX: wp.x + 0.5,
+    centerZ: wp.z + 0.5,
+    pxPerBlock: Math.max(camera.value.pxPerBlock, 2.5),
+  }
+}
+
+function previewTileVersion(ver: TileVersionEntry): void {
+  previewVersion.value = ver
+  void ensureZoomLevelIndexed(currentDim.value, ver.z as PyramidZoom)
+  const span = 256 * Math.pow(2, -ver.z)
+  const tileMinX = ver.tx * span
+  const tileMaxX = tileMinX + span
+  const tileMinZ = ver.ty * span
+  const tileMaxZ = tileMinZ + span
+
+  // 优先聚焦到该瓦片内已点亮区域的中心，避免孤立角落的已探索区块偏出视野中心
+  const dim = currentDimSummary.value
+  let centerX = tileMinX + span / 2
+  let centerZ = tileMinZ + span / 2
+  if (
+    dim &&
+    dim.min_cx !== null &&
+    dim.max_cx !== null &&
+    dim.min_cz !== null &&
+    dim.max_cz !== null
+  ) {
+    const loX = Math.max(tileMinX, dim.min_cx * 16)
+    const hiX = Math.min(tileMaxX, (dim.max_cx + 1) * 16)
+    const loZ = Math.max(tileMinZ, dim.min_cz * 16)
+    const hiZ = Math.min(tileMaxZ, (dim.max_cz + 1) * 16)
+    if (hiX > loX && hiZ > loZ) {
+      centerX = (loX + hiX) / 2
+      centerZ = (loZ + hiZ) / 2
+    }
+  }
+  camera.value = {
+    centerX,
+    centerZ,
+    pxPerBlock: Math.max(camera.value.pxPerBlock, 2.2),
+  }
+}
+
+async function handleRollback(ver: TileVersionEntry): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      `确认将瓦片 (${ver.tx}, ${ver.ty}) 回滚到 v${ver.version_no}？（会生成新版本号保留审计轨迹）`,
+      '回滚瓦片版本',
+      { type: 'warning', confirmButtonText: '确认回滚', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const res = await rollbackTileVersion(
+      ver.dimension_key,
+      ver.z,
+      ver.tx,
+      ver.ty,
+      ver.version_no,
+    )
+    previewVersion.value = null
+    ElMessage.success(`已回滚至 v${res.rolled_back_to_version_no}（新版本 v${res.new_version_no}）`)
+    await loadAll(false)
+  } catch {
+    ElMessage.error('回滚失败')
+  }
+}
+
+async function openSettingsDialog(): Promise<void> {
+  settingsDialogOpen.value = true
+  try {
+    const resp = await getMapSettings()
+    settingsForm.sync_enabled = resp.settings.sync_enabled
+    settingsForm.auto_render_enabled = resp.settings.auto_render_enabled
+    settingsForm.refresh_interval_seconds = resp.settings.refresh_interval_seconds
+    settingsForm.max_chunks_per_sync = resp.settings.max_chunks_per_sync
+    settingsForm.enable_pixel_delta = resp.settings.enable_pixel_delta
+    settingsForm.version_retention_count = resp.settings.version_retention_count
+    settingsForm.version_retention_days = resp.settings.version_retention_days
+    settingsForm.gc_interval_hours = resp.settings.gc_interval_hours
+    recentRuns.value = resp.recent_runs
+    storageStats.value = resp.storage_stats
+  } catch {
+    ElMessage.error('获取渲染设置失败')
+  }
+}
+
+async function saveMapSettings(): Promise<void> {
+  savingSettings.value = true
+  try {
+    await updateMapSettings({ ...settingsForm })
+    ElMessage.success('定时覆盖与版本清理设置已更新')
+    await loadAll(false)
+    const resp = await getMapSettings()
+    recentRuns.value = resp.recent_runs
+    storageStats.value = resp.storage_stats
+  } catch {
+    ElMessage.error('更新设置失败')
+  } finally {
+    savingSettings.value = false
+  }
+}
+
+async function runManualGc(): Promise<void> {
+  runningGc.value = true
+  try {
+    const res = await triggerGcNow()
+    ElMessage.success(
+      `清理完成：裁剪 ${res.versions_pruned} 个过期版本，删除 ${res.files_deleted} 个文件，释放 ${formatBytes(res.bytes_freed)}`,
+    )
+    await loadAll(false)
+    if (settingsDialogOpen.value) {
+      const resp = await getMapSettings()
+      recentRuns.value = resp.recent_runs
+      storageStats.value = resp.storage_stats
+    }
+  } catch {
+    ElMessage.error('触发版本清理失败')
+  } finally {
+    runningGc.value = false
+  }
+}
+
+async function runManualRender(): Promise<void> {
+  renderingNow.value = true
+  try {
+    const run = await triggerRenderNow({
+      dimension_key: currentDim.value,
+      force: renderOpts.force,
+      discover_from_world: renderOpts.discoverFromWorld,
+    })
+    ElMessage.success(
+      `渲染完成：处理 ${run.chunks_processed} 区块，更新 ${run.tiles_updated} 瓦片，新版本 +${run.new_versions_created}`,
+    )
+    await loadAll(false)
+    if (settingsDialogOpen.value) {
+      const resp = await getMapSettings()
+      recentRuns.value = resp.recent_runs
+      storageStats.value = resp.storage_stats
+    }
+  } catch {
+    ElMessage.error('触发服务器渲染失败（请检查 MAP_DATA_ROOT 配置）')
+  } finally {
+    renderingNow.value = false
+  }
+}
+
+watch(currentDim, async () => {
+  previewVersion.value = null
+  await Promise.all([
+    loadTilesForDimension(currentDim.value),
+    loadWaypointsForDimension(currentDim.value),
+    loadVersionsForDimension(currentDim.value),
+  ])
+  centerCameraOnDimension(currentDimSummary.value)
+  await loadViewportChunks()
+})
+
+onMounted(() => {
+  void loadAll(true)
+})
+</script>
+
+<template>
+  <div class="wm-page" data-testid="worldmap-page">
+    <!-- 顶部紧凑工具条 -->
+    <header class="wm-topbar">
+      <div class="wm-topbar__group">
+        <div class="wm-dim-tabs" role="tablist" aria-label="维度切换">
+          <button
+            v-for="dim in overview?.dimensions ?? []"
+            :key="dim.dimension_key"
+            type="button"
+            class="wm-dim-btn"
+            :class="{ 'is-active': dim.dimension_key === currentDim }"
+            @click="currentDim = dim.dimension_key"
+          >
+            {{ dim.display_name }}
+          </button>
+        </div>
+
+        <div v-if="currentDimSummary" class="wm-stats-pill">
+          <span>已点亮 <strong>{{ currentDimSummary.lit_chunk_count }}</strong> 区块</span>
+          <span>·</span>
+          <span><strong>{{ currentDimSummary.tile_count_z0 }}</strong> 瓦片</span>
+          <span>·</span>
+          <span class="wm-mono">rev {{ currentDimSummary.head_revision }}</span>
+        </div>
+
+        <div v-if="overview" class="wm-schedule-pill">
+          <span>
+            {{
+              overview.settings.auto_render_enabled
+                ? `固定每 ${overview.settings.refresh_interval_seconds}s 覆盖更新`
+                : '定时覆盖已暂停'
+            }}
+          </span>
+          <span v-if="overview.next_scheduled_at" class="wm-mono">
+            · 下次 {{ formatMapTime(overview.next_scheduled_at) }}
+          </span>
+        </div>
+      </div>
+
+      <div class="wm-topbar__actions">
+        <el-button
+          size="small"
+          :type="pickCoordMode ? 'primary' : 'default'"
+          @click="pickCoordMode = !pickCoordMode"
+        >
+          {{ pickCoordMode ? '取消选点' : '地图选点建标' }}
+        </el-button>
+        <el-button size="small" @click="showChunkGrid = !showChunkGrid">
+          {{ showChunkGrid ? '隐藏网格' : '显示网格' }}
+        </el-button>
+        <el-button size="small" @click="centerCameraOnDimension(currentDimSummary)">
+          居中
+        </el-button>
+        <el-button size="small" :loading="loading" @click="loadAll(false)">刷新</el-button>
+        <el-button
+          v-if="isAdmin"
+          size="small"
+          type="primary"
+          :loading="renderingNow"
+          data-testid="btn-render-now"
+          @click="runManualRender"
+        >
+          立即渲染世界
+        </el-button>
+        <el-button v-if="isAdmin" size="small" @click="openSettingsDialog">
+          定时与设置
+        </el-button>
+        <el-button size="small" @click="showSidebar = !showSidebar">
+          {{ showSidebar ? '收起侧栏' : '标点/版本' }}
+        </el-button>
+      </div>
+    </header>
+
+    <!-- 历史版本预览提醒条 -->
+    <div v-if="previewVersion" class="wm-preview-bar" data-testid="version-preview-banner">
+      <span>
+        正在预览历史版本：瓦片 ({{ previewVersion.tx }}, {{ previewVersion.ty }})
+        <strong>v{{ previewVersion.version_no }}</strong>
+        （{{ triggerReasonLabel(previewVersion.trigger_reason) }} ·
+        {{ formatMapTime(previewVersion.source_timestamp) }} · 路径
+        <code>{{ previewVersion.file_path }}</code>）
+      </span>
+      <el-button size="small" type="primary" @click="previewVersion = null">
+        退出预览（看最新版）
+      </el-button>
+    </div>
+
+    <!-- 主工作区：画布 + 右侧标点/版本抽屉 -->
+    <div class="wm-body">
+      <MapCanvas
+        v-model:camera="camera"
+        :dimension-key="currentDim"
+        :tiles-by-zoom="tilesByZoom"
+        :chunk-meta-map="chunkMetaMap"
+        :waypoints="visibleWaypoints"
+        :show-chunk-grid="showChunkGrid"
+        :pick-coord-mode="pickCoordMode"
+        :preview-version="previewVersion"
+        @viewport-change="onViewportChange"
+        @pick-coord="openCreateWaypoint"
+        @select-waypoint="flyToWaypoint"
+      />
+
+      <aside v-if="showSidebar" class="wm-sidebar" data-testid="worldmap-sidebar">
+        <div class="wm-sidebar__tabs">
+          <button
+            type="button"
+            class="wm-stab"
+            :class="{ 'is-active': sidebarTab === 'waypoints' }"
+            data-testid="tab-waypoints"
+            @click="sidebarTab = 'waypoints'"
+          >
+            标点 ({{ waypointCounts.all }})
+          </button>
+          <button
+            type="button"
+            class="wm-stab"
+            :class="{ 'is-active': sidebarTab === 'versions' }"
+            data-testid="tab-versions"
+            @click="sidebarTab = 'versions'"
+          >
+            版本管理 ({{ versions.length }})
+          </button>
+        </div>
+
+        <!-- 标点管理面板 -->
+        <div v-if="sidebarTab === 'waypoints'" class="wm-sidebar__content">
+          <div class="wm-wp-controls">
+            <div class="wm-filter-row">
+              <button
+                type="button"
+                class="wm-chip"
+                :class="{ 'is-active': visibilityFilter === 'all' }"
+                @click="visibilityFilter = 'all'"
+              >
+                全部 {{ waypointCounts.all }}
+              </button>
+              <button
+                type="button"
+                class="wm-chip wm-chip--public"
+                :class="{ 'is-active': visibilityFilter === 'public' }"
+                data-testid="filter-public"
+                @click="visibilityFilter = 'public'"
+              >
+                公共 {{ waypointCounts.public }}
+              </button>
+              <button
+                type="button"
+                class="wm-chip wm-chip--personal"
+                :class="{ 'is-active': visibilityFilter === 'personal' }"
+                data-testid="filter-personal"
+                @click="visibilityFilter = 'personal'"
+              >
+                个人 {{ waypointCounts.personal }}
+              </button>
+              <button
+                type="button"
+                class="wm-chip"
+                :class="{ 'is-active': visibilityFilter === 'shared' }"
+                @click="visibilityFilter = 'shared'"
+              >
+                共享 {{ waypointCounts.shared }}
+              </button>
+              <button
+                type="button"
+                class="wm-chip"
+                :class="{ 'is-active': visibilityFilter === 'subscribed' }"
+                data-testid="filter-subscribed"
+                @click="visibilityFilter = 'subscribed'"
+              >
+                已订阅 {{ waypointCounts.subscribed }}
+              </button>
+            </div>
+            <div class="wm-search-row">
+              <el-input
+                v-model="searchQuery"
+                size="small"
+                placeholder="搜标点名称或作者..."
+                clearable
+              />
+              <el-button
+                size="small"
+                type="primary"
+                data-testid="btn-new-waypoint"
+                @click="openCreateWaypoint()"
+              >
+                + 新建
+              </el-button>
+            </div>
+          </div>
+
+          <div class="wm-list">
+            <div v-if="visibleWaypoints.length === 0" class="wm-empty">
+              当前筛选下暂无标点，可点「+ 新建」或开启「地图选点建标」。
+            </div>
+            <article
+              v-for="wp in visibleWaypoints"
+              :key="wp.id"
+              class="wm-card"
+              :data-testid="`wp-item-${wp.visibility}`"
+              @click="flyToWaypoint(wp)"
+            >
+              <div class="wm-card__head">
+                <span class="wm-dot" :style="{ backgroundColor: wp.color }" />
+                <strong class="wm-card__title">{{ wp.name }}</strong>
+                <span class="wm-badge" :class="`wm-badge--${wp.visibility}`">
+                  {{ visibilityLabel(wp.visibility) }}
+                </span>
+              </div>
+              <div class="wm-card__meta">
+                <span class="wm-mono">{{ wp.x }}, {{ wp.y }}, {{ wp.z }}</span>
+                <span>发布者 {{ wp.owner_name }}</span>
+              </div>
+              <p v-if="wp.description" class="wm-card__desc">{{ wp.description }}</p>
+              <div v-if="wp.can_edit || (wp.visibility === 'shared' && !wp.is_mine)" class="wm-card__ops" @click.stop>
+                <button
+                  v-if="wp.visibility === 'shared' && !wp.is_mine"
+                  type="button"
+                  class="wm-link-btn"
+                  :disabled="updatingSubscriptions.has(wp.id)"
+                  @click="toggleWaypointSubscription(wp)"
+                >
+                  {{ wp.is_subscribed ? '取消订阅' : '订阅' }}
+                </button>
+                <template v-if="wp.can_edit">
+                  <button type="button" class="wm-link-btn" @click="openEditWaypoint(wp)">编辑</button>
+                  <button
+                    v-if="wp.is_mine"
+                    type="button"
+                    class="wm-link-btn"
+                    @click="toggleWaypointPublicPersonal(wp)"
+                  >
+                    {{ wp.visibility === 'public' ? '转为个人' : '发布为公共' }}
+                  </button>
+                  <button type="button" class="wm-link-btn wm-link-btn--danger" @click="confirmDeleteWaypoint(wp)">
+                    删除
+                  </button>
+                </template>
+              </div>
+            </article>
+          </div>
+        </div>
+
+        <!-- 版本管理面板 -->
+        <div v-else class="wm-sidebar__content">
+          <div class="wm-ver-hint">
+            每次固定周期覆盖或手动渲染若像素发生变化，会生成不可变磁盘快照与递增版本号，支持随时预览与回滚。
+          </div>
+          <div class="wm-list">
+            <div v-if="versions.length === 0" class="wm-empty">
+              暂无已渲染瓦片版本，上报点亮区块后等待定时刷新或由管理员点「立即渲染世界」。
+            </div>
+            <article
+              v-for="ver in versions"
+              :key="ver.id"
+              class="wm-card"
+              :class="{ 'is-previewing': previewVersion?.id === ver.id }"
+              data-testid="version-card"
+            >
+              <div class="wm-card__head">
+                <strong class="wm-mono">v{{ ver.version_no }}</strong>
+                <span class="wm-mono wm-muted">瓦片 ({{ ver.tx }}, {{ ver.ty }})</span>
+                <span class="wm-badge wm-badge--public" v-if="ver.is_current">当前</span>
+                <span class="wm-badge wm-badge--shared">{{ triggerReasonLabel(ver.trigger_reason) }}</span>
+                <span
+                  class="wm-badge"
+                  :class="ver.storage_kind === 'reverse_delta' ? 'wm-badge--delta' : 'wm-badge--full'"
+                  data-testid="version-storage-badge"
+                >
+                  {{
+                    ver.storage_kind === 'reverse_delta'
+                      ? `Diff (${ver.changed_pixels ?? 0}px)`
+                      : '全图'
+                  }}
+                </span>
+              </div>
+              <div class="wm-card__meta">
+                <span>贡献者：{{ ver.contributor_name || '服务器' }}</span>
+                <span>{{ ver.lit_chunk_count }} 区块 · {{ formatBytes(ver.file_size_bytes) }}</span>
+              </div>
+              <div class="wm-card__meta">
+                <span>覆盖时间：{{ formatMapTime(ver.source_timestamp) }}</span>
+              </div>
+              <div class="wm-card__path" :title="ver.file_path">{{ ver.file_path }}</div>
+              <p v-if="ver.note" class="wm-card__desc">{{ ver.note }}</p>
+              <div class="wm-card__ops">
+                <button
+                  type="button"
+                  class="wm-link-btn"
+                  data-testid="btn-preview-version"
+                  @click="previewTileVersion(ver)"
+                >
+                  预览此版本
+                </button>
+                <button
+                  v-if="isAdmin && !ver.is_current"
+                  type="button"
+                  class="wm-link-btn wm-link-btn--danger"
+                  data-testid="btn-rollback-version"
+                  @click="handleRollback(ver)"
+                >
+                  回滚到此版本
+                </button>
+              </div>
+            </article>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- 新建 / 编辑标点弹窗 -->
+    <el-dialog
+      v-model="wpDialogOpen"
+      :title="editingWaypoint ? '编辑地图标点' : '新建地图标点'"
+      width="440px"
+    >
+      <el-alert
+        v-if="waypointConflict"
+        title="云端标点已有变化，当前表单保留为草稿"
+        type="warning"
+        :closable="false"
+        show-icon
+      />
+      <el-form label-position="top" size="small">
+        <el-form-item label="标点名称">
+          <el-input v-model="wpForm.name" maxlength="80" placeholder="例如：主城刷石机 / 秘密矿洞" />
+        </el-form-item>
+
+        <el-form-item label="可见范围（公共 / 个人隔离）">
+          <el-radio-group v-model="wpForm.visibility">
+            <el-radio value="public">公共标点（全服可见）</el-radio>
+            <el-radio value="personal" :disabled="editingWaypoint?.is_mine === false">
+              个人标点（仅自己可见）
+            </el-radio>
+            <el-radio value="shared">共享标点（供他人订阅）</el-radio>
+          </el-radio-group>
+        </el-form-item>
+
+        <div class="wm-coord-inputs">
+          <el-form-item label="X">
+            <el-input-number v-model="wpForm.x" :controls="false" style="width: 100%" />
+          </el-form-item>
+          <el-form-item label="Z">
+            <el-input-number v-model="wpForm.z" :controls="false" style="width: 100%" />
+          </el-form-item>
+        </div>
+
+        <el-form-item label="Y 高度">
+          <span v-if="waypointUsesSurface">保存时取该位置地表上方的高度</span>
+          <template v-else>
+            <span>当前 {{ editingWaypoint?.y }}</span>
+            <el-button link type="primary" @click="refreshWaypointHeight = true">
+              按地表重新定位
+            </el-button>
+          </template>
+        </el-form-item>
+
+        <el-form-item label="标点颜色">
+          <div class="wm-color-row">
+            <button
+              v-for="c in COLOR_PRESETS"
+              :key="c"
+              type="button"
+              class="wm-swatch"
+              :class="{ 'is-selected': wpForm.color === c }"
+              :style="{ backgroundColor: c }"
+              @click="wpForm.color = c"
+            />
+            <el-input v-model="wpForm.color" style="width: 100px" />
+          </div>
+        </el-form-item>
+
+        <el-form-item label="标点图标">
+          <el-select v-model="wpForm.icon" filterable allow-create>
+            <el-option v-for="(label, id) in WAYPOINT_ICONS" :key="id" :label="label" :value="id" />
+          </el-select>
+        </el-form-item>
+
+        <el-form-item label="备注（可选）">
+          <el-input
+            v-model="wpForm.description"
+            type="textarea"
+            :rows="2"
+            maxlength="300"
+            placeholder="补充用途、传送方式或注意事项"
+          />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="wpDialogOpen = false">取消</el-button>
+        <template v-if="waypointConflict">
+          <el-button size="small" @click="saveConflictAsPersonal">另存为个人点</el-button>
+          <el-button
+            v-if="latestEditableWaypoint"
+            size="small"
+            type="primary"
+            @click="openEditWaypoint(latestEditableWaypoint)"
+          >载入云端最新版</el-button>
+        </template>
+        <el-button v-else size="small" type="primary" :loading="wpSaving" @click="submitWaypoint">
+          {{ wpForm.visibility === 'personal' ? '保存' : '发布' }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 管理员：固定时间覆盖与服务器地图渲染设置弹窗 -->
+    <el-dialog v-model="settingsDialogOpen" title="固定周期覆盖与服务器渲染设置" width="560px">
+      <el-form label-position="left" label-width="150px" size="small">
+        <el-form-item label="允许客户端同步">
+          <el-switch v-model="settingsForm.sync_enabled" />
+        </el-form-item>
+        <el-form-item label="启用固定周期覆盖">
+          <el-switch v-model="settingsForm.auto_render_enabled" />
+        </el-form-item>
+        <el-form-item label="固定刷新周期（秒）">
+          <el-input-number
+            v-model="settingsForm.refresh_interval_seconds"
+            :min="10"
+            :max="86400"
+            :step="30"
+          />
+        </el-form-item>
+        <el-form-item label="历史像素 Diff 压缩">
+          <el-switch v-model="settingsForm.enable_pixel_delta" />
+        </el-form-item>
+        <el-form-item label="每瓦片保留版本数">
+          <el-input-number
+            v-model="settingsForm.version_retention_count"
+            :min="1"
+            :max="500"
+            :step="5"
+          />
+        </el-form-item>
+        <el-form-item label="历史版本保留天数">
+          <el-input-number
+            v-model="settingsForm.version_retention_days"
+            :min="1"
+            :max="3650"
+            :step="7"
+          />
+        </el-form-item>
+        <el-form-item label="自动清理周期（小时）">
+          <el-input-number
+            v-model="settingsForm.gc_interval_hours"
+            :min="1"
+            :max="720"
+            :step="6"
+          />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="savingSettings" @click="saveMapSettings">
+            保存定时与清理设置
+          </el-button>
+          <el-button
+            :loading="runningGc"
+            data-testid="btn-gc-now"
+            @click="runManualGc"
+          >
+            立即清理过期版本
+          </el-button>
+        </el-form-item>
+      </el-form>
+
+      <div v-if="storageStats" class="wm-storage-bar">
+        <span>快照总计 <strong>{{ storageStats.total_versions }}</strong></span>
+        <span>·</span>
+        <span>全图 <strong>{{ storageStats.full_versions }}</strong> / 像素Diff <strong>{{ storageStats.delta_versions }}</strong></span>
+        <span>·</span>
+        <span>占用 <strong>{{ formatBytes(storageStats.total_bytes) }}</strong></span>
+      </div>
+
+      <div class="wm-divider" />
+
+      <div class="wm-manual-box">
+        <div class="wm-manual-box__title">立即从服务器存储地图渲染（Anvil .mca）</div>
+        <div class="wm-manual-box__opts">
+          <el-checkbox v-model="renderOpts.force">强制重绘所有已点亮区块</el-checkbox>
+          <el-checkbox v-model="renderOpts.discoverFromWorld">
+            自动扫描服务器 .mca 发现未点亮区块
+          </el-checkbox>
+        </div>
+        <el-button
+          size="small"
+          type="primary"
+          :loading="renderingNow"
+          @click="runManualRender"
+        >
+          立即执行渲染覆盖
+        </el-button>
+      </div>
+
+      <div v-if="recentRuns.length > 0" class="wm-runs">
+        <div class="wm-manual-box__title">最近渲染记录</div>
+        <div v-for="run in recentRuns" :key="run.id" class="wm-run-row">
+          <span class="wm-mono">#{{ run.id }}</span>
+          <span>{{ run.trigger_reason === 'scheduled' ? '定时覆盖' : '手动触发' }}</span>
+          <span>{{ run.status }}</span>
+          <span>{{ run.chunks_processed }} 块 / {{ run.tiles_updated }} 瓦片 / +{{ run.new_versions_created }} 版</span>
+          <span class="wm-muted">{{ formatMapTime(run.started_at) }}</span>
+        </div>
+      </div>
+    </el-dialog>
+  </div>
+</template>
+
+<style scoped>
+.wm-page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--pch-bg);
+  color: var(--pch-text);
+}
+
+.wm-topbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border-bottom: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-panel);
+}
+
+.wm-topbar__group,
+.wm-topbar__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--pch-space-2);
+}
+
+.wm-dim-tabs {
+  display: inline-flex;
+  border: 1px solid var(--pch-hairline-light);
+  border-radius: var(--pch-radius-sm);
+  overflow: hidden;
+}
+
+.wm-dim-btn {
+  padding: 4px 10px;
+  border: none;
+  background-color: var(--pch-bg-raised);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+  cursor: pointer;
+}
+
+.wm-dim-btn.is-active {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+  font-weight: 600;
+}
+
+.wm-stats-pill,
+.wm-schedule-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--pch-radius-sm);
+  border: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-raised);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+}
+
+.wm-stats-pill strong {
+  color: var(--pch-text-strong);
+}
+
+.wm-preview-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  padding: var(--pch-space-2) var(--pch-space-3);
+  background-color: var(--pch-dirt-soft);
+  border-bottom: 1px solid var(--pch-dirt);
+  color: var(--pch-text-strong);
+  font-size: var(--pch-text-xs);
+}
+
+.wm-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wm-sidebar {
+  flex: 0 0 330px;
+  max-width: 90vw;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-panel);
+}
+
+.wm-sidebar__tabs {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-bottom: 1px solid var(--pch-hairline);
+}
+
+.wm-stab {
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border: none;
+  border-bottom: 2px solid transparent;
+  background-color: transparent;
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-sm);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.wm-stab.is-active {
+  color: var(--pch-accent);
+  border-bottom-color: var(--pch-accent);
+  background-color: var(--pch-bg-raised);
+}
+
+.wm-sidebar__content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.wm-wp-controls {
+  flex: 0 0 auto;
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border-bottom: 1px solid var(--pch-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: var(--pch-space-2);
+}
+
+.wm-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wm-chip {
+  padding: 2px 8px;
+  border-radius: var(--pch-radius-sm);
+  border: 1px solid var(--pch-hairline-light);
+  background-color: var(--pch-bg-raised);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+  cursor: pointer;
+}
+
+.wm-chip.is-active {
+  border-color: var(--pch-accent);
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+  font-weight: 600;
+}
+
+.wm-chip--personal.is-active {
+  border-color: var(--pch-redstone);
+  background-color: var(--pch-redstone-soft);
+  color: var(--pch-redstone);
+}
+
+.wm-search-row {
+  display: flex;
+  gap: var(--pch-space-2);
+}
+
+.wm-ver-hint {
+  flex: 0 0 auto;
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border-bottom: 1px solid var(--pch-hairline);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+  line-height: 1.45;
+}
+
+.wm-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: var(--pch-space-2) var(--pch-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--pch-space-2);
+}
+
+.wm-empty {
+  padding: var(--pch-space-4) var(--pch-space-2);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+  text-align: center;
+}
+
+.wm-card {
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border-radius: var(--pch-radius-md);
+  border: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color var(--pch-dur-fast) var(--pch-ease);
+}
+
+.wm-card:hover {
+  border-color: var(--pch-hairline-light);
+}
+
+.wm-card.is-previewing {
+  border-color: var(--pch-dirt);
+}
+
+.wm-card__head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--pch-text-sm);
+  color: var(--pch-text-strong);
+}
+
+.wm-card__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: 0 0 auto;
+}
+
+.wm-badge {
+  font-size: var(--pch-text-2xs);
+  padding: 1px 6px;
+  border-radius: var(--pch-radius-sm);
+  font-weight: 600;
+  flex: 0 0 auto;
+}
+
+.wm-badge--public {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+}
+
+.wm-badge--personal {
+  background-color: var(--pch-redstone-soft);
+  color: var(--pch-redstone);
+}
+
+.wm-badge--shared {
+  background-color: var(--pch-dirt-soft);
+  color: var(--pch-text-strong);
+}
+
+.wm-badge--delta {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+  border: 1px solid var(--pch-accent);
+}
+
+.wm-badge--full {
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text-muted);
+  border: 1px solid var(--pch-hairline-light);
+}
+
+.wm-storage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  margin-bottom: var(--pch-space-2);
+  border-radius: var(--pch-radius-sm);
+  border: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-raised);
+  font-size: var(--pch-text-xs);
+  color: var(--pch-text-muted);
+}
+
+.wm-storage-bar strong {
+  color: var(--pch-text-strong);
+}
+
+.wm-card__meta {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  font-size: var(--pch-text-xs);
+  color: var(--pch-text-muted);
+}
+
+.wm-card__path {
+  font-family: var(--pch-font-mono);
+  font-size: var(--pch-text-2xs);
+  color: var(--pch-text-muted);
+  background-color: var(--pch-bg-panel);
+  padding: 2px 6px;
+  border-radius: var(--pch-radius-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-card__desc {
+  font-size: var(--pch-text-xs);
+  color: var(--pch-text);
+  line-height: 1.4;
+}
+
+.wm-card__ops {
+  display: flex;
+  gap: var(--pch-space-3);
+  margin-top: 2px;
+}
+
+.wm-link-btn {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: var(--pch-text-xs);
+  color: var(--pch-accent);
+  cursor: pointer;
+}
+
+.wm-link-btn:hover {
+  text-decoration: underline;
+}
+
+.wm-link-btn--danger {
+  color: var(--pch-redstone);
+}
+
+.wm-coord-inputs {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--pch-space-2);
+}
+
+.wm-color-row {
+  display: flex;
+  align-items: center;
+  gap: var(--pch-space-2);
+}
+
+.wm-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--pch-radius-sm);
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+
+.wm-swatch.is-selected {
+  border-color: var(--pch-text-strong);
+}
+
+.wm-divider {
+  height: 1px;
+  background-color: var(--pch-hairline);
+  margin: var(--pch-space-3) 0;
+}
+
+.wm-manual-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--pch-space-2);
+}
+
+.wm-manual-box__title {
+  font-size: var(--pch-text-sm);
+  font-weight: 600;
+  color: var(--pch-text-strong);
+}
+
+.wm-manual-box__opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pch-space-3);
+}
+
+.wm-runs {
+  margin-top: var(--pch-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wm-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--pch-text-xs);
+  padding: 4px 8px;
+  border-radius: var(--pch-radius-sm);
+  background-color: var(--pch-bg-raised);
+}
+
+.wm-mono {
+  font-family: var(--pch-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.wm-muted {
+  color: var(--pch-text-muted);
+}
+
+@media (max-width: 820px) {
+  .wm-body {
+    flex-direction: column;
+  }
+  .wm-sidebar {
+    flex: 0 0 42%;
+    max-width: none;
+    border-left: none;
+    border-top: 1px solid var(--pch-hairline);
+  }
+}
+</style>

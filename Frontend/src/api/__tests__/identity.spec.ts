@@ -18,6 +18,9 @@ import {
   issueBindCode,
   confirmBind,
   claimBind,
+  issueModAuthCode,
+  parseModLoopbackPort,
+  buildModLoopbackUrl,
 } from '../../api/identity'
 
 const mocked = http as unknown as {
@@ -129,5 +132,31 @@ describe('identity API client', () => {
       expect(mocked.post).toHaveBeenCalledWith('/bind/claim', { username: 'steve', password: 'password123' })
       expect(result).toEqual(authResponse)
     })
+  })
+})
+
+describe('模组授权码', () => {
+  it('issueModAuthCode POST /auth/mod-code 带 mod_id 与 ttl', async () => {
+    mocked.post.mockResolvedValueOnce({ data: { code: 'PCH-ABCD-EFGH', mod_id: 'voxelmap', expires_in: 120, expires_at: 'x' } })
+    const r = await issueModAuthCode('voxelmap', 120)
+    expect(mocked.post).toHaveBeenCalledWith('/auth/mod-code', { mod_id: 'voxelmap', ttl_seconds: 120 })
+    expect(r.code).toBe('PCH-ABCD-EFGH')
+  })
+
+  it('parseModLoopbackPort 只接受 1024-65535 的纯数字端口', () => {
+    expect(parseModLoopbackPort('55754')).toBe(55754)
+    expect(parseModLoopbackPort('80')).toBeNull()
+    expect(parseModLoopbackPort('70000')).toBeNull()
+    expect(parseModLoopbackPort('5000; rm')).toBeNull()
+    expect(parseModLoopbackPort(undefined)).toBeNull()
+  })
+
+  it('buildModLoopbackUrl 固定回环 127.0.0.1 并编码参数', () => {
+    const url = buildModLoopbackUrl(55754, 'PCH-ABCD-EFGH', 'st1', 'http://h/mod-auth?done=1')
+    expect(url.startsWith('http://127.0.0.1:55754/callback?')).toBe(true)
+    const q = new URL(url).searchParams
+    expect(q.get('code')).toBe('PCH-ABCD-EFGH')
+    expect(q.get('state')).toBe('st1')
+    expect(q.get('return_to')).toBe('http://h/mod-auth?done=1')
   })
 })

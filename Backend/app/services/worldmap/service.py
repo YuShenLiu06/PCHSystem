@@ -1,0 +1,886 @@
+"""全服世界地图业务编排与固定周期覆盖调度器（worldmap service）。
+
+核心能力：
+1. ``run_render_cycle``：
+   - 扫描待渲染的已点亮区块（含：新点亮、收到更新时间戳覆盖、或服务器 ``.mca`` 文件时间戳更新的已点亮区块）。
+   - 若管理员显式指定 ``discover_from_world=True``，可从服务器 ``MC_WORLD_ROOT`` 发现已生成区块并点亮。
+   - 通过 ``asyncio.to_thread`` + ``asyncio.Semaphore`` 卸载纯 CPU 渲染（RS-7）。
+   - 先 CAS 原子写盘（``MAP_DATA_ROOT``），再在 DB 行锁内切指针 + 追加 ``tile_versions``；
+     commit 失败自动清理本次新建孤儿文件并回滚。
+   - 自动级联重算 ``z-1 .. z-4`` 四叉树金字塔父瓦片。
+2. ``rollback_tile``：
+   - 将指定瓦片回滚至历史 ``target_version_no``（生成新版本号指向历史不可变磁盘文件），
+     若是 ``z0`` 瓦片同步刷新父级金字塔。
+3. ``WorldMapScheduler``：
+   - 挂接 FastAPI lifespan，按 ``worldmap.refresh_interval_seconds`` 固定周期后台执行
+     最新时间覆盖渲染，并暴露 ``next_scheduled_at`` 供前端展示倒计时/下次刷新时间。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Literal, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.db import async_session_factory
+from app.models.worldmap import LitChunk, MapDimension, MapRenderRun, MapTile, MapTileVersion
+from app.repositories import worldmap_repo
+from app.schemas.worldmap import (
+    ChunkReportItem,
+    RenderRunBrief,
+    TileRollbackResponse,
+    TileTriggerReason,
+    WorldMapGcResponse,
+)
+from app.services.worldmap.anvil_renderer import (
+    PYRAMID_MIN_Z,
+    encode_reverse_delta_png,
+    list_available_world_chunks,
+    read_mca_chunk_timestamps_batch,
+    reconstruct_reverse_delta_chain,
+    render_parent_tile_png,
+    render_z0_tile_png,
+    resolve_region_dir,
+)
+from app.services.worldmap.storage import (
+    MapDataNotConfigured,
+    cleanup_stale_tmp_files,
+    cleanup_tile_file,
+    delete_unreferenced_tile_files,
+    read_tile_bytes,
+    write_tile_cas,
+)
+
+logger = logging.getLogger(__name__)
+
+# 逆向像素 Diff 关键帧步长（v1 / v11 / v21 ... 保留全图，避免历史还原链过长）
+DELTA_KEYFRAME_INTERVAL = 10
+
+# 限制并发 CPU 瓦片渲染任务数（防多玩家/大批量刷新打满容器 CPU）
+_RENDER_SEMAPHORE = asyncio.Semaphore(4)
+# 单进程渲染周期串行锁（防止定时周期与手动触发重叠写同批次）
+_CYCLE_LOCK = asyncio.Lock()
+
+
+def _now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _check_fresh_mca_timestamps(
+    mc_world_root: str,
+    dimension_key: str,
+    chunks: list[tuple[int, int, Optional[datetime]]],
+) -> list[tuple[int, int, datetime]]:
+    """纯同步批量检查：按 .mca 文件 mtime 预筛 + 分组读头，找出晚于 ``last_rendered_at`` 的已点亮区块。"""
+    region_dir = resolve_region_dir(mc_world_root, dimension_key)
+    if region_dir is None or not chunks:
+        return []
+    rendered_map = {(cx, cz): last_rendered_at for cx, cz, last_rendered_at in chunks}
+    ts_map = read_mca_chunk_timestamps_batch(
+        region_dir,
+        [(cx, cz) for cx, cz, _ in chunks],
+        min_rendered_by_coord=rendered_map,
+    )
+    stale: list[tuple[int, int, datetime]] = []
+    for cx, cz, last_rendered_at in chunks:
+        mca_ts = ts_map.get((cx, cz))
+        if mca_ts is None:
+            continue
+        if last_rendered_at is None or mca_ts > last_rendered_at:
+            stale.append((cx, cz, mca_ts))
+    return stale
+
+
+async def _maybe_compact_previous_version(
+    session: AsyncSession,
+    map_data_root: str,
+    dimension_key: str,
+    tile: MapTile,
+    new_full_png: bytes,
+    *,
+    enable_pixel_delta: bool,
+    created_files: list[str],
+    obsolete_candidates: set[str],
+) -> None:
+    """将刚被覆盖的上一版本 ``v(n-1)`` 压缩为相对 ``v(n)`` 的逆向 RGBA XOR Diff PNG。
+
+    不变量：
+    - 关键帧（``(version_no - 1) % DELTA_KEYFRAME_INTERVAL == 0``，即 v1/v11/v21...）保留全图。
+    - 仅当 Diff 体积严格小于原全图时才替换，确保绝不倒涨磁盘占用。
+    - 原全图路径加入 ``obsolete_candidates``，延后至事务提交成功且确认 DB 零引用后才删盘。
+    """
+    if not enable_pixel_delta or tile.version_no < 2:
+        return
+    prev_version_no = tile.version_no - 1
+    if (prev_version_no - 1) % DELTA_KEYFRAME_INTERVAL == 0:
+        return
+
+    prev_ver = await worldmap_repo.get_tile_version_row(session, tile.id, prev_version_no)
+    if prev_ver is None or prev_ver.storage_kind != "full":
+        return
+    if prev_ver.file_path == tile.file_path:
+        return
+
+    old_png = await asyncio.to_thread(read_tile_bytes, map_data_root, prev_ver.file_path)
+    if old_png is None:
+        return
+
+    try:
+        delta_png, changed_px = await asyncio.to_thread(
+            encode_reverse_delta_png, old_png, new_full_png
+        )
+    except Exception as exc:
+        logger.warning(
+            "reverse delta encode skipped for tile (%s,%s,%s) v%s: %s",
+            tile.z,
+            tile.tx,
+            tile.ty,
+            prev_version_no,
+            exc,
+        )
+        return
+
+    if len(delta_png) >= len(old_png):
+        return
+
+    delta_rel, _, created_delta = await asyncio.to_thread(
+        write_tile_cas,
+        map_data_root,
+        dimension_key,
+        tile.z,
+        tile.tx,
+        tile.ty,
+        delta_png,
+        filename_prefix="d_",
+    )
+    if created_delta:
+        created_files.append(delta_rel)
+
+    old_path = prev_ver.file_path
+    prev_ver.file_path = delta_rel
+    prev_ver.storage_kind = "reverse_delta"
+    prev_ver.changed_pixels = changed_px
+    prev_ver.file_size_bytes = len(delta_png)
+    await session.flush()
+    obsolete_candidates.add(old_path)
+
+
+async def _cleanup_unreferenced_candidates(
+    session: AsyncSession,
+    map_data_root: str,
+    candidates: set[str],
+    *,
+    grace_seconds: int = 0,
+) -> tuple[int, int]:
+    """在事务提交后检查引用计数，安全删除已彻底失引的旧版本文件。"""
+    if not candidates:
+        return 0, 0
+    unreferenced = await worldmap_repo.find_unreferenced_file_paths(session, candidates)
+    if not unreferenced:
+        return 0, 0
+    return await asyncio.to_thread(
+        delete_unreferenced_tile_files,
+        map_data_root,
+        unreferenced,
+        grace_seconds=grace_seconds,
+    )
+
+
+async def load_tile_png(
+    session: AsyncSession,
+    map_data_root: str,
+    dimension_key: str,
+    z: int,
+    tx: int,
+    ty: int,
+    *,
+    version_no: Optional[int] = None,
+) -> Optional[tuple[bytes, str, int, str, str]]:
+    """读取瓦片完整 PNG 字节（若历史版本为 ``reverse_delta`` 则沿逆向链无损还原）。
+
+    返回 ``(png_bytes, content_hash, version_no, file_path, storage_kind)``，不存在返回 ``None``。
+    """
+    if version_no is None:
+        record = await worldmap_repo.get_tile_file_record(
+            session, dimension_key, z, tx, ty, version_no=None
+        )
+        if record is None:
+            return None
+        file_path, content_hash, cur_ver = record
+        data = await asyncio.to_thread(read_tile_bytes, map_data_root, file_path)
+        if data is None:
+            return None
+        return data, content_hash, cur_ver, file_path, "full"
+
+    chain = await worldmap_repo.get_tile_version_chain(
+        session, dimension_key, z, tx, ty, version_no
+    )
+    if not chain:
+        return None
+    target = chain[0]
+    if target.storage_kind == "full":
+        data = await asyncio.to_thread(read_tile_bytes, map_data_root, target.file_path)
+        if data is None:
+            return None
+        return data, target.content_hash, target.version_no, target.file_path, "full"
+
+    anchor = chain[-1]
+    if anchor.storage_kind != "full":
+        return None
+
+    anchor_bytes = await asyncio.to_thread(read_tile_bytes, map_data_root, anchor.file_path)
+    if anchor_bytes is None:
+        return None
+
+    # 链是 [target(v_k), v_{k+1}, ..., anchor(v_m)]；逆向还原顺序为 v_{m-1} -> ... -> v_k
+    deltas_newer_to_older: list[bytes] = []
+    for step in reversed(chain[:-1]):
+        delta_raw = await asyncio.to_thread(read_tile_bytes, map_data_root, step.file_path)
+        if delta_raw is None:
+            return None
+        deltas_newer_to_older.append(delta_raw)
+
+    reconstructed = await asyncio.to_thread(
+        reconstruct_reverse_delta_chain, anchor_bytes, deltas_newer_to_older
+    )
+    return (
+        reconstructed,
+        target.content_hash,
+        target.version_no,
+        target.file_path,
+        "reverse_delta",
+    )
+
+
+async def _rebuild_pyramid_ancestors(
+    session: AsyncSession,
+    map_data_root: str,
+    dim: MapDimension,
+    updated_z0_coords: set[tuple[int, int]],
+    *,
+    contributor_account_id: Optional[int],
+    trigger_reason: TileTriggerReason,
+    source_timestamp: datetime,
+    revision: int,
+    created_files: list[str],
+    obsolete_candidates: set[str],
+    enable_pixel_delta: bool = True,
+    note: Optional[str] = None,
+) -> tuple[int, int]:
+    """根据本轮变更的 ``z0`` 坐标，逐级更新 ``z-1 .. PYRAMID_MIN_Z`` 父级瓦片。"""
+    tiles_updated = 0
+    versions_created = 0
+    current_level_coords = set(updated_z0_coords)
+
+    for child_z in range(0, PYRAMID_MIN_Z, -1):
+        parent_z = child_z - 1
+        parent_coords = {(tx >> 1, ty >> 1) for tx, ty in current_level_coords}
+        if not parent_coords:
+            break
+        next_level_coords: set[tuple[int, int]] = set()
+
+        for ptx, pty in sorted(parent_coords):
+            child_tx_min, child_tx_max = ptx * 2, ptx * 2 + 1
+            child_ty_min, child_ty_max = pty * 2, pty * 2 + 1
+            children = (
+                await session.execute(
+                    select(MapTile).where(
+                        MapTile.dimension_id == dim.id,
+                        MapTile.z == child_z,
+                        MapTile.tx >= child_tx_min,
+                        MapTile.tx <= child_tx_max,
+                        MapTile.ty >= child_ty_min,
+                        MapTile.ty <= child_ty_max,
+                    )
+                )
+            ).scalars().all()
+            if not children:
+                continue
+
+            quadrants: dict[tuple[int, int], bytes] = {}
+            total_chunks = 0
+            for ch in children:
+                raw = await asyncio.to_thread(read_tile_bytes, map_data_root, ch.file_path)
+                if raw is not None:
+                    quadrants[(ch.tx - child_tx_min, ch.ty - child_ty_min)] = raw
+                total_chunks += ch.lit_chunk_count
+            if not quadrants:
+                continue
+
+            async with _RENDER_SEMAPHORE:
+                parent_png = await asyncio.to_thread(render_parent_tile_png, quadrants)
+            rel_path, content_hash, created_new = await asyncio.to_thread(
+                write_tile_cas,
+                map_data_root,
+                dim.dimension_key,
+                parent_z,
+                ptx,
+                pty,
+                parent_png,
+            )
+            if created_new:
+                created_files.append(rel_path)
+
+            parent_tile, ver_created = await worldmap_repo.upsert_tile_and_version(
+                session,
+                dimension_id=dim.id,
+                z=parent_z,
+                tx=ptx,
+                ty=pty,
+                file_path=rel_path,
+                content_hash=content_hash,
+                lit_chunk_count=total_chunks,
+                contributor_account_id=contributor_account_id,
+                trigger_reason=trigger_reason,
+                source_timestamp=source_timestamp,
+                revision=revision,
+                note=note,
+                file_size_bytes=len(parent_png),
+            )
+            tiles_updated += 1
+            if ver_created:
+                versions_created += 1
+                await _maybe_compact_previous_version(
+                    session,
+                    map_data_root,
+                    dim.dimension_key,
+                    parent_tile,
+                    parent_png,
+                    enable_pixel_delta=enable_pixel_delta,
+                    created_files=created_files,
+                    obsolete_candidates=obsolete_candidates,
+                )
+            next_level_coords.add((ptx, pty))
+
+        current_level_coords = next_level_coords
+
+    return tiles_updated, versions_created
+
+
+async def run_render_cycle(
+    session: AsyncSession,
+    *,
+    trigger_reason: Literal["scheduled", "manual"] = "scheduled",
+    triggered_by_account_id: Optional[int] = None,
+    dimension_key: Optional[str] = None,
+    force: bool = False,
+    discover_from_world: bool = False,
+) -> RenderRunBrief:
+    """执行一次全服地图渲染与按最新时间覆盖周期。"""
+    settings = get_settings()
+    if not settings.map_data_root or not settings.map_data_root.strip():
+        raise MapDataNotConfigured("map_data_root is not configured")
+
+    async with _CYCLE_LOCK:
+        run_started = _now_utc()
+        run_row = MapRenderRun(
+            trigger_reason=trigger_reason,
+            status="running",
+            triggered_by_account_id=triggered_by_account_id,
+            started_at=run_started,
+        )
+        session.add(run_row)
+        await session.flush()
+
+        created_files: list[str] = []
+        obsolete_candidates: set[str] = set()
+        total_chunks_processed = 0
+        total_tiles_updated = 0
+        total_versions_created = 0
+
+        try:
+            map_settings = await worldmap_repo.get_settings_snapshot(session)
+            dims = (
+                [await worldmap_repo.get_or_create_dimension(session, dimension_key)]
+                if dimension_key
+                else await worldmap_repo.ensure_default_dimensions(session)
+            )
+
+            for dim in dims:
+                # 1. 可选：管理员从服务器世界 .mca 主动发现已生成区块并点亮
+                if discover_from_world and settings.mc_world_root:
+                    world_chunks = await asyncio.to_thread(
+                        list_available_world_chunks,
+                        settings.mc_world_root,
+                        dim.dimension_key,
+                    )
+                    if world_chunks:
+                        items = [
+                            ChunkReportItem(cx=cx, cz=cz, observed_at=ts)
+                            for cx, cz, ts in world_chunks
+                        ]
+                        await worldmap_repo.report_lit_chunks(
+                            session,
+                            dim.dimension_key,
+                            triggered_by_account_id,
+                            items,
+                        )
+
+                all_lit = (
+                    await session.execute(
+                        select(LitChunk).where(LitChunk.dimension_id == dim.id)
+                    )
+                ).scalars().all()
+                if not all_lit:
+                    continue
+
+                # 2. 检查服务器 .mca 文件是否有更新时间戳（已点亮区块建筑变化自动覆盖）
+                if settings.mc_world_root:
+                    check_input = [
+                        (c.cx, c.cz, c.last_rendered_at) for c in all_lit if not c.dirty
+                    ]
+                    if check_input:
+                        stale_mca = await asyncio.to_thread(
+                            _check_fresh_mca_timestamps,
+                            settings.mc_world_root,
+                            dim.dimension_key,
+                            check_input,
+                        )
+                        if stale_mca:
+                            lit_by_coord = {(c.cx, c.cz): c for c in all_lit}
+                            for cx, cz, mca_ts in stale_mca:
+                                row = lit_by_coord.get((cx, cz))
+                                if row is not None:
+                                    row.dirty = True
+                                    if mca_ts > row.last_contributed_at:
+                                        row.last_contributed_at = mca_ts
+
+                # 3. 按固定瓦片格 (tx, ty) 分组，确定本轮需要重绘的 z0 瓦片
+                chunks_by_tile: dict[tuple[int, int], list[LitChunk]] = {}
+                dirty_tiles: set[tuple[int, int]] = set()
+                for c in all_lit:
+                    key = (c.tx, c.ty)
+                    chunks_by_tile.setdefault(key, []).append(c)
+                    if force or c.dirty or c.last_rendered_at is None:
+                        dirty_tiles.add(key)
+
+                if not dirty_tiles:
+                    continue
+
+                rev = await worldmap_repo.bump_dimension_revision(session, dim.id)
+                updated_z0: set[tuple[int, int]] = set()
+                latest_dim_contributor: Optional[int] = triggered_by_account_id
+                latest_dim_ts = run_started
+
+                for tx, ty in sorted(dirty_tiles):
+                    tile_chunks = chunks_by_tile[(tx, ty)]
+                    coords = [(c.cx, c.cz) for c in tile_chunks]
+                    rendered_chunk_ids = [c.id for c in tile_chunks]
+                    max_rendered_rev = max(c.revision for c in tile_chunks)
+                    # 找出该瓦片内最新贡献者与最新时间（按最新时间覆盖原则）
+                    latest_chunk = max(tile_chunks, key=lambda c: c.last_contributed_at)
+                    tile_contributor = (
+                        latest_chunk.last_contributor_account_id
+                        or latest_chunk.first_contributor_account_id
+                        or triggered_by_account_id
+                    )
+                    tile_source_ts = latest_chunk.last_contributed_at
+
+                    async with _RENDER_SEMAPHORE:
+                        png_bytes, mca_cnt, mca_ts = await asyncio.to_thread(
+                            render_z0_tile_png,
+                            settings.mc_world_root,
+                            dim.dimension_key,
+                            tx,
+                            ty,
+                            coords,
+                        )
+                    if mca_ts is not None and mca_ts > tile_source_ts:
+                        tile_source_ts = mca_ts
+
+                    rel_path, content_hash, created_new = await asyncio.to_thread(
+                        write_tile_cas,
+                        settings.map_data_root,
+                        dim.dimension_key,
+                        0,
+                        tx,
+                        ty,
+                        png_bytes,
+                    )
+                    if created_new:
+                        created_files.append(rel_path)
+
+                    note = (
+                        f"服务器 .mca 渲染 {mca_cnt}/{len(tile_chunks)} 区块"
+                        if mca_cnt > 0
+                        else f"点亮区块占位渲染 {len(tile_chunks)} 区块"
+                    )
+                    z0_tile, ver_created = await worldmap_repo.upsert_tile_and_version(
+                        session,
+                        dimension_id=dim.id,
+                        z=0,
+                        tx=tx,
+                        ty=ty,
+                        file_path=rel_path,
+                        content_hash=content_hash,
+                        lit_chunk_count=len(tile_chunks),
+                        contributor_account_id=tile_contributor,
+                        trigger_reason=trigger_reason,
+                        source_timestamp=tile_source_ts,
+                        revision=rev,
+                        note=note,
+                        file_size_bytes=len(png_bytes),
+                    )
+                    if ver_created:
+                        await _maybe_compact_previous_version(
+                            session,
+                            settings.map_data_root,
+                            dim.dimension_key,
+                            z0_tile,
+                            png_bytes,
+                            enable_pixel_delta=map_settings.enable_pixel_delta,
+                            created_files=created_files,
+                            obsolete_candidates=obsolete_candidates,
+                        )
+                    await worldmap_repo.mark_tile_chunks_rendered(
+                        session, rendered_chunk_ids, max_rendered_rev, _now_utc()
+                    )
+
+                    total_chunks_processed += len(tile_chunks)
+                    total_tiles_updated += 1
+                    if ver_created:
+                        total_versions_created += 1
+                    updated_z0.add((tx, ty))
+                    if tile_contributor is not None:
+                        latest_dim_contributor = tile_contributor
+                    if tile_source_ts > latest_dim_ts:
+                        latest_dim_ts = tile_source_ts
+
+                # 4. 级联更新 z-1 .. z-4 缩略金字塔
+                if updated_z0:
+                    p_tiles, p_vers = await _rebuild_pyramid_ancestors(
+                        session,
+                        settings.map_data_root,
+                        dim,
+                        updated_z0,
+                        contributor_account_id=latest_dim_contributor,
+                        trigger_reason=trigger_reason,
+                        source_timestamp=latest_dim_ts,
+                        revision=rev,
+                        created_files=created_files,
+                        obsolete_candidates=obsolete_candidates,
+                        enable_pixel_delta=map_settings.enable_pixel_delta,
+                        note="父级金字塔自动更新",
+                    )
+                    total_tiles_updated += p_tiles
+                    total_versions_created += p_vers
+
+            run_row.status = "completed"
+            run_row.chunks_processed = total_chunks_processed
+            run_row.tiles_updated = total_tiles_updated
+            run_row.new_versions_created = total_versions_created
+            run_row.finished_at = _now_utc()
+            await session.commit()
+            if obsolete_candidates:
+                await _cleanup_unreferenced_candidates(
+                    session, settings.map_data_root, obsolete_candidates, grace_seconds=0
+                )
+
+        except Exception as exc:
+            await session.rollback()
+            for rel_path in created_files:
+                try:
+                    cleanup_tile_file(settings.map_data_root, rel_path)
+                except Exception:
+                    logger.warning("cleanup orphan tile failed: %s", rel_path)
+            logger.exception("worldmap render cycle failed: %s", exc)
+            # 独立记录失败批次
+            fail_row = MapRenderRun(
+                trigger_reason=trigger_reason,
+                status="failed",
+                triggered_by_account_id=triggered_by_account_id,
+                error_message=str(exc)[:500],
+                started_at=run_started,
+                finished_at=_now_utc(),
+            )
+            session.add(fail_row)
+            await session.commit()
+            raise
+
+        runs = await worldmap_repo.list_recent_render_runs(session, limit=1)
+        return runs[0]
+
+
+async def rollback_tile(
+    session: AsyncSession,
+    *,
+    dimension_key: str,
+    z: int,
+    tx: int,
+    ty: int,
+    target_version_no: int,
+    operator_account_id: int,
+    note: Optional[str] = None,
+) -> TileRollbackResponse:
+    """将指定瓦片回滚至历史版本（append-only 追加新版本号指向历史不可变磁盘文件）。"""
+    settings = get_settings()
+    if not settings.map_data_root or not settings.map_data_root.strip():
+        raise MapDataNotConfigured("map_data_root is not configured")
+
+    dim = await worldmap_repo.get_dimension_by_key(session, dimension_key)
+    if dim is None:
+        raise worldmap_repo.WorldMapNotFound("dimension not found")
+
+    target_ver = (
+        await session.execute(
+            select(MapTileVersion).where(
+                MapTileVersion.dimension_id == dim.id,
+                MapTileVersion.z == z,
+                MapTileVersion.tx == tx,
+                MapTileVersion.ty == ty,
+                MapTileVersion.version_no == target_version_no,
+            )
+        )
+    ).scalar_one_or_none()
+    if target_ver is None:
+        raise worldmap_repo.WorldMapNotFound(
+            f"tile version v{target_version_no} not found"
+        )
+
+    # 读取目标历史版本全图（若为 reverse_delta 则沿逆向链无损还原）
+    loaded = await load_tile_png(
+        session,
+        settings.map_data_root,
+        dim.dimension_key,
+        z,
+        tx,
+        ty,
+        version_no=target_version_no,
+    )
+    if loaded is None:
+        raise worldmap_repo.WorldMapNotFound("historical tile file missing on disk")
+    restored_png, restored_hash, _, _, target_storage_kind = loaded
+
+    created_files: list[str] = []
+    obsolete_candidates: set[str] = set()
+    try:
+        map_settings = await worldmap_repo.get_settings_snapshot(session)
+        if target_storage_kind == "full":
+            new_file_path = target_ver.file_path
+            new_hash = target_ver.content_hash
+        else:
+            # 目标版本已被压成 reverse_delta：把还原后的全图原子落盘作为新 HEAD
+            new_file_path, new_hash, created_new = await asyncio.to_thread(
+                write_tile_cas,
+                settings.map_data_root,
+                dim.dimension_key,
+                z,
+                tx,
+                ty,
+                restored_png,
+            )
+            if created_new:
+                created_files.append(new_file_path)
+
+        rev = await worldmap_repo.bump_dimension_revision(session, dim.id)
+        rollback_note = (
+            f"回滚至 v{target_version_no}" + (f"（{note.strip()}）" if note and note.strip() else "")
+        )
+        tile, ver_created = await worldmap_repo.upsert_tile_and_version(
+            session,
+            dimension_id=dim.id,
+            z=z,
+            tx=tx,
+            ty=ty,
+            file_path=new_file_path,
+            content_hash=new_hash,
+            lit_chunk_count=target_ver.lit_chunk_count,
+            contributor_account_id=operator_account_id,
+            trigger_reason="rollback",
+            source_timestamp=target_ver.source_timestamp,
+            revision=rev,
+            note=rollback_note,
+            file_size_bytes=len(restored_png),
+        )
+        if ver_created:
+            await _maybe_compact_previous_version(
+                session,
+                settings.map_data_root,
+                dim.dimension_key,
+                tile,
+                restored_png,
+                enable_pixel_delta=map_settings.enable_pixel_delta,
+                created_files=created_files,
+                obsolete_candidates=obsolete_candidates,
+            )
+        if z == 0:
+            await _rebuild_pyramid_ancestors(
+                session,
+                settings.map_data_root,
+                dim,
+                {(tx, ty)},
+                contributor_account_id=operator_account_id,
+                trigger_reason="rollback",
+                source_timestamp=target_ver.source_timestamp,
+                revision=rev,
+                created_files=created_files,
+                obsolete_candidates=obsolete_candidates,
+                enable_pixel_delta=map_settings.enable_pixel_delta,
+                note=f"随 z0 ({tx},{ty}) 回滚同步刷新",
+            )
+        await session.commit()
+        if obsolete_candidates:
+            await _cleanup_unreferenced_candidates(
+                session, settings.map_data_root, obsolete_candidates, grace_seconds=0
+            )
+    except Exception:
+        await session.rollback()
+        for rel in created_files:
+            try:
+                cleanup_tile_file(settings.map_data_root, rel)
+            except Exception:
+                pass
+        raise
+
+    return TileRollbackResponse(
+        dimension_key=dim.dimension_key,
+        z=z,
+        tx=tx,
+        ty=ty,
+        new_version_no=tile.version_no,
+        rolled_back_to_version_no=target_version_no,
+        file_path=tile.file_path,
+        content_hash=tile.content_hash,
+    )
+
+
+async def run_version_gc(
+    session: AsyncSession,
+    *,
+    grace_seconds: int = 300,
+    tmp_max_age_seconds: int = 3600,
+) -> WorldMapGcResponse:
+    """二阶段引用计数安全清理过期版本与孤儿瓦片文件。
+
+    Phase 1：在 DB 事务内按保留条数与保留天数裁剪最旧版本（绝不删当前 HEAD），提交；
+    Phase 2：重新核对 ``tiles`` + ``tile_versions`` 剩余引用，仅删除彻底零引用且超过宽限期的磁盘文件，
+             同时顺手清理 ``.tmp/`` 残留临时文件。
+    """
+    settings = get_settings()
+    if not settings.map_data_root or not settings.map_data_root.strip():
+        raise MapDataNotConfigured("map_data_root is not configured")
+
+    async with _CYCLE_LOCK:
+        map_settings = await worldmap_repo.get_settings_snapshot(session)
+        versions_pruned, candidates = await worldmap_repo.prune_expired_tile_versions(
+            session,
+            retention_count=map_settings.version_retention_count,
+            retention_days=map_settings.version_retention_days,
+        )
+        await session.commit()
+
+        files_deleted, bytes_freed = await _cleanup_unreferenced_candidates(
+            session,
+            settings.map_data_root,
+            candidates,
+            grace_seconds=grace_seconds,
+        )
+        tmp_cleaned = await asyncio.to_thread(
+            cleanup_stale_tmp_files,
+            settings.map_data_root,
+            max_age_seconds=tmp_max_age_seconds,
+        )
+        return WorldMapGcResponse(
+            versions_pruned=versions_pruned,
+            files_deleted=files_deleted,
+            bytes_freed=bytes_freed,
+            tmp_files_cleaned=tmp_cleaned,
+        )
+
+
+# ===========================================================================
+# 固定周期后台渲染调度器（挂载于 FastAPI lifespan）
+# ===========================================================================
+
+
+class WorldMapScheduler:
+    """固定间隔后台调度器：按 ``worldmap.refresh_interval_seconds`` 周期执行覆盖渲染，并按小时定时 GC。"""
+
+    def __init__(self) -> None:
+        self._task: Optional[asyncio.Task[None]] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._next_scheduled_at: Optional[datetime] = None
+        self._last_gc_at: Optional[datetime] = None
+
+    @property
+    def next_scheduled_at(self) -> Optional[datetime]:
+        return self._next_scheduled_at
+
+    def start(self) -> None:
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event = asyncio.Event()
+        self._task = asyncio.create_task(self._loop(), name="worldmap-scheduler")
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+            self._task = None
+        self._next_scheduled_at = None
+
+    async def _loop(self) -> None:
+        assert self._stop_event is not None
+        while not self._stop_event.is_set():
+            interval = get_settings().worldmap_refresh_interval_seconds
+            auto_enabled = get_settings().worldmap_auto_render_enabled
+            try:
+                async with async_session_factory() as session:
+                    snap = await worldmap_repo.get_settings_snapshot(session)
+                    interval = max(10, snap.refresh_interval_seconds)
+                    auto_enabled = snap.auto_render_enabled
+            except Exception:
+                # 启动阶段 DB 未迁移/暂不可达时回退默认间隔，不中断循环
+                pass
+
+            self._next_scheduled_at = (
+                _now_utc() + timedelta(seconds=interval) if auto_enabled else None
+            )
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                break
+            except asyncio.TimeoutError:
+                pass
+
+            settings = get_settings()
+            if not settings.map_data_root or not settings.map_data_root.strip():
+                continue
+
+            try:
+                async with async_session_factory() as session:
+                    snap = await worldmap_repo.get_settings_snapshot(session)
+                    if snap.auto_render_enabled:
+                        await run_render_cycle(session, trigger_reason="scheduled")
+                    gc_due = self._last_gc_at is None or (
+                        _now_utc() - self._last_gc_at
+                        >= timedelta(hours=max(1, snap.gc_interval_hours))
+                    )
+                    if gc_due:
+                        try:
+                            gc_res = await run_version_gc(session, grace_seconds=300)
+                            self._last_gc_at = _now_utc()
+                            if gc_res.versions_pruned > 0 or gc_res.files_deleted > 0:
+                                logger.info(
+                                    "worldmap auto-gc pruned=%d deleted=%d freed=%dB",
+                                    gc_res.versions_pruned,
+                                    gc_res.files_deleted,
+                                    gc_res.bytes_freed,
+                                )
+                        except Exception as gc_exc:
+                            logger.warning("scheduled worldmap gc failed: %s", gc_exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("scheduled worldmap render tick failed: %s", exc)
+
+
+scheduler = WorldMapScheduler()

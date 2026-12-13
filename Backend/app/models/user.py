@@ -128,3 +128,31 @@ class JwtRevocation(Base):
     revoked_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
+
+
+class ModAuthCode(Base):
+    """客户端模组一次性授权码（浏览器一键回跳 / 复制兜底共用）。
+
+    由已登录 Web JWT 签发，短时有效（默认 300s）、单次消费，经
+    ``POST /auth/mod-exchange`` 兑换为带 ``mod_id`` claim 的独立 JWT 对。
+    """
+
+    __tablename__ = "mod_auth_codes"
+    __table_args__ = {"schema": "users"}
+
+    code: Mapped[str] = mapped_column(Text, primary_key=True)
+    account_id: Mapped[int] = mapped_column(
+        ForeignKey("users.web_accounts.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    active_uuid: Mapped[Optional[UUID]] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True
+    )
+    mod_id: Mapped[str] = mapped_column(String(64), nullable=False, default="voxelmap")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    issued_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    exchanged_ip: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )

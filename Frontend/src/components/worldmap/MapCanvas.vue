@@ -1,0 +1,1303 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  fetchTileBlob,
+  type ChunkAttribution,
+  type TileEntry,
+  type TileVersionEntry,
+  type WaypointItem,
+} from '../../api/worldmap'
+import {
+  MIN_TILE_DRAW_PX,
+  blockToChunk,
+  chunkKey,
+  detailLevelLabel,
+  formatMapTime,
+  resolveDetailLevel,
+  screenToWorld,
+  selectPyramidZoom,
+  tileKey,
+  tileWorldSpan,
+  visibilityLabel,
+  worldToScreen,
+  type MapCamera,
+  type MapDetailLevel,
+  type PyramidZoom,
+} from '../../utils/worldmapCoords'
+import {
+  clusterVisibleWaypoints,
+  computeExpandCamera,
+  type ClusterMarker,
+  type MapMarkerItem,
+} from '../../utils/worldmapCluster'
+
+const props = defineProps<{
+  dimensionKey: string
+  tilesByZoom: Record<number, TileEntry[]>
+  chunkMetaMap: Map<string, ChunkAttribution>
+  waypoints: WaypointItem[]
+  showChunkGrid: boolean
+  pickCoordMode: boolean
+  previewVersion: TileVersionEntry | null
+  camera: MapCamera
+}>()
+
+const emit = defineEmits<{
+  'update:camera': [cam: MapCamera]
+  'viewport-change': [
+    bounds: {
+      min_cx: number
+      max_cx: number
+      min_cz: number
+      max_cz: number
+      z: PyramidZoom
+      detailLevel: MapDetailLevel
+    },
+  ]
+  'pick-coord': [coord: { x: number; z: number }]
+  'select-waypoint': [wp: WaypointItem]
+}>()
+
+const containerRef = ref<HTMLDivElement | null>(null)
+const canvasRef = ref<HTMLCanvasElement | null>(null)
+const viewWidth = ref(800)
+const viewHeight = ref(600)
+
+// 瓦片位图缓存（按 dim:z:tx:ty:hash:ver 缓存；组件卸载或驱逐时主动 close 防泄漏）
+interface CachedBitmap {
+  bitmap: ImageBitmap
+}
+const bitmapCache = new Map<string, CachedBitmap>()
+const inflightTiles = new Set<string>()
+const failedTilesUntil = new Map<string, number>()
+const MAX_CACHED_TILES = 160
+const FAILED_TILE_COOLDOWN_MS = 5000
+
+// 拖拽状态
+let dragging = false
+let dragMoved = false
+let dragStartX = 0
+let dragStartY = 0
+let dragOrigCenterX = 0
+let dragOrigCenterZ = 0
+
+// 鼠标悬停状态（近景精确到区块贡献者；远景自动降级为瓦片级概览，0 额外请求）
+const hoverState = ref<{
+  sx: number
+  sy: number
+  bx: number
+  bz: number
+  cx: number
+  cz: number
+  chunk: ChunkAttribution | null
+  tileFallback: TileEntry | null
+} | null>(null)
+
+const activeZoom = computed<PyramidZoom>(() => selectPyramidZoom(props.camera.pxPerBlock))
+const detailLevel = computed<MapDetailLevel>(() => resolveDetailLevel(props.camera.pxPerBlock))
+
+// 按缩放层缓存瓦片索引 Map（避免 60fps 重绘每帧重复 new Map）
+const tileMapsByZoom = computed<Record<number, Map<string, TileEntry>>>(() => {
+  const out: Record<number, Map<string, TileEntry>> = {}
+  for (const [zKey, list] of Object.entries(props.tilesByZoom)) {
+    const zNum = Number(zKey)
+    const map = new Map<string, TileEntry>()
+    for (const t of list ?? []) {
+      map.set(tileKey(t.z, t.tx, t.ty), t)
+    }
+    out[zNum] = map
+  }
+  return out
+})
+
+// 当前缩放层的瓦片索引 Map
+const activeTileIndex = computed(
+  () => tileMapsByZoom.value[activeZoom.value] ?? tileMapsByZoom.value[0] ?? new Map<string, TileEntry>(),
+)
+
+// 屏幕内可见标点动态聚类（靠近自动合并、缩放自动聚合/拆开）
+const mapMarkers = computed<MapMarkerItem[]>(() =>
+  clusterVisibleWaypoints(props.waypoints, props.camera, viewWidth.value, viewHeight.value),
+)
+
+// 当前展开的聚合气泡 ID（点击簇弹出标点列表 + 「放大拆开」按钮）
+const openClusterId = ref<string | null>(null)
+const openCluster = computed<ClusterMarker | null>(() => {
+  if (!openClusterId.value) return null
+  for (const item of mapMarkers.value) {
+    if (item.kind === 'cluster' && item.id === openClusterId.value) return item
+  }
+  return null
+})
+
+const clusterPopoverStyle = computed(() => {
+  const c = openCluster.value
+  if (!c) return {}
+  const popW = 268
+  const popH = 260
+  const left = Math.min(Math.max(10, c.sx - popW / 2), Math.max(10, viewWidth.value - popW - 10))
+  const preferTop = c.sy + 24
+  const top =
+    preferTop + popH <= viewHeight.value - 10
+      ? preferTop
+      : Math.max(10, c.sy - popH - 18)
+  return { left: `${left}px`, top: `${top}px` }
+})
+
+function toggleCluster(cluster: ClusterMarker): void {
+  openClusterId.value = openClusterId.value === cluster.id ? null : cluster.id
+}
+
+function expandClusterZoom(cluster: ClusterMarker): void {
+  const nextCam = computeExpandCamera(cluster, props.camera, viewWidth.value, viewHeight.value)
+  openClusterId.value = null
+  emit('update:camera', nextCam)
+}
+
+function selectWaypointFromPopover(wp: WaypointItem): void {
+  openClusterId.value = null
+  emit('select-waypoint', wp)
+}
+
+const tooltipStyle = computed(() => {
+  if (!hoverState.value) return {}
+  const offset = 16
+  const maxLeft = Math.max(8, viewWidth.value - 260)
+  const maxTop = Math.max(8, viewHeight.value - 150)
+  const left = Math.min(maxLeft, Math.max(8, hoverState.value.sx + offset))
+  const top = Math.min(maxTop, Math.max(8, hoverState.value.sy + offset))
+  return { left: `${left}px`, top: `${top}px` }
+})
+
+function cacheKey(dim: string, z: number, tx: number, ty: number, tag: string): string {
+  return `${dim}|${z}|${tx}|${ty}|${tag}`
+}
+
+function evictIfNeeded(): void {
+  while (bitmapCache.size > MAX_CACHED_TILES) {
+    const oldestKey = bitmapCache.keys().next().value
+    if (!oldestKey) break
+    const item = bitmapCache.get(oldestKey)
+    item?.bitmap.close()
+    bitmapCache.delete(oldestKey)
+  }
+}
+
+async function ensureTileLoaded(
+  dim: string,
+  z: number,
+  tx: number,
+  ty: number,
+  tag: string,
+  versionNo?: number,
+): Promise<void> {
+  const key = cacheKey(dim, z, tx, ty, tag)
+  if (bitmapCache.has(key) || inflightTiles.has(key)) return
+  const cooldownUntil = failedTilesUntil.get(key)
+  if (cooldownUntil !== undefined && Date.now() < cooldownUntil) return
+  inflightTiles.add(key)
+  try {
+    const blob = await fetchTileBlob(dim, z, tx, ty, versionNo)
+    const bitmap = await createImageBitmap(blob)
+    if (dim !== props.dimensionKey) {
+      bitmap.close()
+      return
+    }
+    failedTilesUntil.delete(key)
+    bitmapCache.set(key, { bitmap })
+    evictIfNeeded()
+    scheduleDraw()
+  } catch {
+    // 失败后短暂退避，防止 401/404/断网时随鼠标移动疯狂重发请求
+    failedTilesUntil.set(key, Date.now() + FAILED_TILE_COOLDOWN_MS)
+  } finally {
+    inflightTiles.delete(key)
+  }
+}
+
+let rafId = 0
+function scheduleDraw(): void {
+  if (rafId) return
+  rafId = requestAnimationFrame(() => {
+    rafId = 0
+    drawCanvas()
+  })
+}
+
+// 缓存主题色令牌，仅在挂载和主题切换时读取，避免 60fps 热循环重复触发 getComputedStyle
+const themeColors = {
+  bgFog: '#0b1220',
+  grid: '#273449',
+  accent: '#4ade80',
+  dirt: '#7c5a3c',
+}
+
+function refreshThemeColors(): void {
+  const el = containerRef.value ?? document.documentElement
+  const style = getComputedStyle(el)
+  themeColors.bgFog = style.getPropertyValue('--pch-bg').trim() || '#0b1220'
+  themeColors.grid = style.getPropertyValue('--pch-hairline-light').trim() || '#273449'
+  themeColors.accent = style.getPropertyValue('--pch-accent').trim() || '#4ade80'
+  themeColors.dirt = style.getPropertyValue('--pch-dirt').trim() || '#7c5a3c'
+}
+
+function drawCanvas(): void {
+  const canvas = canvasRef.value
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+
+  const w = viewWidth.value
+  const h = viewHeight.value
+  const dpr = window.devicePixelRatio || 1
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr)
+    canvas.height = Math.round(h * dpr)
+  }
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.imageSmoothingEnabled = false
+
+  const bgFog = themeColors.bgFog
+  const gridColor = themeColors.grid
+  const accentColor = themeColors.accent
+  const dirtColor = themeColors.dirt
+
+  ctx.fillStyle = bgFog
+  ctx.fillRect(0, 0, w, h)
+
+  // 计算当前可视世界坐标范围
+  const tl = screenToWorld(0, 0, props.camera, w, h)
+  const br = screenToWorld(w, h, props.camera, w, h)
+
+  // 决定绘制层级：若存在该层瓦片则用该层，否则回退 z0
+  const preferredZ = activeZoom.value
+  const drawZ: PyramidZoom =
+    (tileMapsByZoom.value[preferredZ]?.size ?? 0) > 0 ? preferredZ : 0
+  const span = tileWorldSpan(drawZ)
+
+  const minTx = Math.floor(tl.bx / span)
+  const maxTx = Math.floor(br.bx / span)
+  const minTy = Math.floor(tl.bz / span)
+  const maxTy = Math.floor(br.bz / span)
+  const pxSpan = span * props.camera.pxPerBlock
+
+  const tileMap = tileMapsByZoom.value[drawZ] ?? new Map<string, TileEntry>()
+
+  // 瓦片在屏幕上小到不足 MIN_TILE_DRAW_PX 像素时直接剔除，不发无效瓦片请求
+  if (pxSpan >= MIN_TILE_DRAW_PX) {
+    // 准备回退层（若目标层新瓦片尚未下载完成，临时用已缓存的相邻层垫底防闪黑）
+    const parentZ = (drawZ - 1) as PyramidZoom
+    const parentIndex = tileMapsByZoom.value[parentZ] ?? new Map<string, TileEntry>()
+
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const entry = tileMap.get(tileKey(drawZ, tx, ty))
+        if (!entry) continue
+
+        const isPreviewTarget =
+          props.previewVersion !== null &&
+          props.previewVersion.z === drawZ &&
+          props.previewVersion.tx === tx &&
+          props.previewVersion.ty === ty
+
+        const tag = isPreviewTarget
+          ? `v${props.previewVersion!.version_no}`
+          : entry.content_hash
+        const key = cacheKey(props.dimensionKey, drawZ, tx, ty, tag)
+        const cached = bitmapCache.get(key)
+
+        const { sx, sy } = worldToScreen(tx * span, ty * span, props.camera, w, h)
+
+        if (cached) {
+          ctx.drawImage(
+            cached.bitmap,
+            Math.floor(sx),
+            Math.floor(sy),
+            Math.ceil(pxSpan),
+            Math.ceil(pxSpan),
+          )
+        } else {
+          // 历史版本预览尚未拉回/失败时优先用当前最新版垫底防黑块；否则用父层象限临时垫底防跨层闪黑
+          const currentFallback = isPreviewTarget
+            ? bitmapCache.get(cacheKey(props.dimensionKey, drawZ, tx, ty, entry.content_hash))
+            : undefined
+          if (currentFallback) {
+            ctx.drawImage(
+              currentFallback.bitmap,
+              Math.floor(sx),
+              Math.floor(sy),
+              Math.ceil(pxSpan),
+              Math.ceil(pxSpan),
+            )
+          } else {
+            const ptx = Math.floor(tx / 2)
+            const pty = Math.floor(ty / 2)
+            const parentEntry = parentIndex.get(tileKey(parentZ, ptx, pty))
+            if (parentEntry) {
+              const pCached = bitmapCache.get(
+                cacheKey(props.dimensionKey, parentZ, ptx, pty, parentEntry.content_hash),
+              )
+              if (pCached) {
+                const qx = ((tx % 2) + 2) % 2
+                const qy = ((ty % 2) + 2) % 2
+                ctx.drawImage(
+                  pCached.bitmap,
+                  qx * 128,
+                  qy * 128,
+                  128,
+                  128,
+                  Math.floor(sx),
+                  Math.floor(sy),
+                  Math.ceil(pxSpan),
+                  Math.ceil(pxSpan),
+                )
+              }
+            }
+          }
+          void ensureTileLoaded(
+            props.dimensionKey,
+            drawZ,
+            tx,
+            ty,
+            tag,
+            isPreviewTarget ? props.previewVersion!.version_no : undefined,
+          )
+        }
+
+        if (isPreviewTarget) {
+          ctx.save()
+          ctx.strokeStyle = dirtColor
+          ctx.lineWidth = 2.5
+          ctx.setLineDash([6, 4])
+          ctx.strokeRect(
+            Math.floor(sx) + 1,
+            Math.floor(sy) + 1,
+            Math.ceil(pxSpan) - 2,
+            Math.ceil(pxSpan) - 2,
+          )
+          ctx.restore()
+        }
+      }
+    }
+  }
+
+  // 可选 16×16 区块网格叠加（仅在精细区块级 LOD 显示，缩小时自动隐藏免糊成一片）
+  if (props.showChunkGrid && detailLevel.value === 'chunk') {
+    const minCx = Math.floor(tl.bx / 16)
+    const maxCx = Math.floor(br.bx / 16)
+    const minCz = Math.floor(tl.bz / 16)
+    const maxCz = Math.floor(br.bz / 16)
+
+    ctx.save()
+    ctx.strokeStyle = gridColor
+    ctx.globalAlpha = 0.45
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    for (let cx = minCx; cx <= maxCx + 1; cx++) {
+      const { sx } = worldToScreen(cx * 16, 0, props.camera, w, h)
+      const x = Math.round(sx) + 0.5
+      ctx.moveTo(x, 0)
+      ctx.lineTo(x, h)
+    }
+    for (let cz = minCz; cz <= maxCz + 1; cz++) {
+      const { sy } = worldToScreen(0, cz * 16, props.camera, w, h)
+      const y = Math.round(sy) + 0.5
+      ctx.moveTo(0, y)
+      ctx.lineTo(w, y)
+    }
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // 原点 (0, 0) 十字参考线
+  const origin = worldToScreen(0, 0, props.camera, w, h)
+  if (origin.sx >= -20 && origin.sx <= w + 20 && origin.sy >= -20 && origin.sy <= h + 20) {
+    ctx.save()
+    ctx.strokeStyle = accentColor
+    ctx.globalAlpha = 0.65
+    ctx.lineWidth = 1.5
+    ctx.beginPath()
+    ctx.moveTo(origin.sx - 8, origin.sy)
+    ctx.lineTo(origin.sx + 8, origin.sy)
+    ctx.moveTo(origin.sx, origin.sy - 8)
+    ctx.lineTo(origin.sx, origin.sy + 8)
+    ctx.stroke()
+    ctx.restore()
+  }
+
+  // 鼠标悬停高亮框：近景高亮 16×16 区块，中远景高亮当前瓦片区域
+  if (hoverState.value) {
+    if (detailLevel.value === 'chunk') {
+      const { cx, cz, chunk } = hoverState.value
+      const topLeft = worldToScreen(cx * 16, cz * 16, props.camera, w, h)
+      const size = 16 * props.camera.pxPerBlock
+      ctx.save()
+      ctx.strokeStyle = chunk ? accentColor : gridColor
+      ctx.lineWidth = chunk ? 2 : 1.2
+      ctx.strokeRect(
+        Math.floor(topLeft.sx) + 0.5,
+        Math.floor(topLeft.sy) + 0.5,
+        Math.max(4, Math.ceil(size)),
+        Math.max(4, Math.ceil(size)),
+      )
+      if (chunk) {
+        ctx.fillStyle = accentColor
+        ctx.globalAlpha = 0.14
+        ctx.fillRect(
+          Math.floor(topLeft.sx),
+          Math.floor(topLeft.sy),
+          Math.max(4, Math.ceil(size)),
+          Math.max(4, Math.ceil(size)),
+        )
+      }
+      ctx.restore()
+    } else if (hoverState.value.tileFallback) {
+      const tf = hoverState.value.tileFallback
+      const tSpan = tileWorldSpan(tf.z as PyramidZoom)
+      const topLeft = worldToScreen(tf.tx * tSpan, tf.ty * tSpan, props.camera, w, h)
+      const size = tSpan * props.camera.pxPerBlock
+      ctx.save()
+      ctx.strokeStyle = accentColor
+      ctx.lineWidth = 1.5
+      ctx.strokeRect(
+        Math.floor(topLeft.sx) + 0.5,
+        Math.floor(topLeft.sy) + 0.5,
+        Math.max(4, Math.ceil(size)),
+        Math.max(4, Math.ceil(size)),
+      )
+      ctx.restore()
+    }
+  }
+}
+
+let viewportTimer: number | null = null
+function emitViewportDebounced(): void {
+  if (viewportTimer !== null) window.clearTimeout(viewportTimer)
+  viewportTimer = window.setTimeout(() => {
+    viewportTimer = null
+    const tl = screenToWorld(0, 0, props.camera, viewWidth.value, viewHeight.value)
+    const br = screenToWorld(viewWidth.value, viewHeight.value, props.camera, viewWidth.value, viewHeight.value)
+    const minCx = Math.floor(tl.bx / 16) - 2
+    const maxCx = Math.floor(br.bx / 16) + 2
+    const minCz = Math.floor(tl.bz / 16) - 2
+    const maxCz = Math.floor(br.bz / 16) + 2
+    // 限制请求窗口在合理范围（最大 120×120 区块）
+    const clampSpan = (lo: number, hi: number): [number, number] => {
+      if (hi - lo <= 120) return [lo, hi]
+      const mid = Math.floor((lo + hi) / 2)
+      return [mid - 60, mid + 60]
+    }
+    const [cx0, cx1] = clampSpan(minCx, maxCx)
+    const [cz0, cz1] = clampSpan(minCz, maxCz)
+    emit('viewport-change', {
+      min_cx: cx0,
+      max_cx: cx1,
+      min_cz: cz0,
+      max_cz: cz1,
+      z: activeZoom.value,
+      detailLevel: detailLevel.value,
+    })
+  }, 160)
+}
+
+function findTileAtBlock(bx: number, bz: number): TileEntry | null {
+  const z = (props.tilesByZoom[activeZoom.value]?.length ?? 0) > 0 ? activeZoom.value : 0
+  const span = tileWorldSpan(z)
+  const tx = Math.floor(bx / span)
+  const ty = Math.floor(bz / span)
+  return activeTileIndex.value.get(tileKey(z, tx, ty)) ?? null
+}
+
+function updateHoverFromEvent(e: PointerEvent): void {
+  const rect = canvasRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const sx = e.clientX - rect.left
+  const sy = e.clientY - rect.top
+  const { bx, bz } = screenToWorld(sx, sy, props.camera, viewWidth.value, viewHeight.value)
+  const { cx, cz } = blockToChunk(bx, bz)
+  const chunk =
+    detailLevel.value === 'chunk' ? (props.chunkMetaMap.get(chunkKey(cx, cz)) ?? null) : null
+  const tileFallback = detailLevel.value !== 'chunk' ? findTileAtBlock(bx, bz) : null
+  hoverState.value = { sx, sy, bx, bz, cx, cz, chunk, tileFallback }
+  scheduleDraw()
+}
+
+function onPointerDown(e: PointerEvent): void {
+  if (e.button !== 0) return
+  openClusterId.value = null
+  dragging = true
+  dragMoved = false
+  dragStartX = e.clientX
+  dragStartY = e.clientY
+  dragOrigCenterX = props.camera.centerX
+  dragOrigCenterZ = props.camera.centerZ
+  canvasRef.value?.setPointerCapture(e.pointerId)
+}
+
+function onPointerMove(e: PointerEvent): void {
+  if (dragging) {
+    const dx = e.clientX - dragStartX
+    const dy = e.clientY - dragStartY
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragMoved = true
+    emit('update:camera', {
+      ...props.camera,
+      centerX: dragOrigCenterX - dx / props.camera.pxPerBlock,
+      centerZ: dragOrigCenterZ - dy / props.camera.pxPerBlock,
+    })
+  }
+  updateHoverFromEvent(e)
+}
+
+function onPointerUp(e: PointerEvent): void {
+  if (!dragging) return
+  dragging = false
+  try {
+    canvasRef.value?.releasePointerCapture(e.pointerId)
+  } catch {
+    // 忽略未捕获情况
+  }
+  if (!dragMoved && props.pickCoordMode) {
+    const rect = canvasRef.value?.getBoundingClientRect()
+    if (rect) {
+      const { bx, bz } = screenToWorld(
+        e.clientX - rect.left,
+        e.clientY - rect.top,
+        props.camera,
+        viewWidth.value,
+        viewHeight.value,
+      )
+      emit('pick-coord', { x: bx, z: bz })
+    }
+  }
+}
+
+function onPointerLeave(): void {
+  hoverState.value = null
+  scheduleDraw()
+}
+
+function onWheel(e: WheelEvent): void {
+  e.preventDefault()
+  openClusterId.value = null
+  const rect = canvasRef.value?.getBoundingClientRect()
+  if (!rect) return
+  const sx = e.clientX - rect.left
+  const sy = e.clientY - rect.top
+  const before = {
+    x: props.camera.centerX + (sx - viewWidth.value / 2) / props.camera.pxPerBlock,
+    z: props.camera.centerZ + (sy - viewHeight.value / 2) / props.camera.pxPerBlock,
+  }
+  const factor = e.deltaY < 0 ? 1.25 : 0.8
+  const nextScale = Math.min(16, Math.max(0.04, props.camera.pxPerBlock * factor))
+  const nextCenterX = before.x - (sx - viewWidth.value / 2) / nextScale
+  const nextCenterZ = before.z - (sy - viewHeight.value / 2) / nextScale
+  emit('update:camera', {
+    centerX: nextCenterX,
+    centerZ: nextCenterZ,
+    pxPerBlock: nextScale,
+  })
+}
+
+let resizeObserver: ResizeObserver | null = null
+let themeObserver: MutationObserver | null = null
+
+function onKeyDown(e: KeyboardEvent): void {
+  if (e.key === 'Escape' && openClusterId.value) {
+    openClusterId.value = null
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeyDown)
+  refreshThemeColors()
+  if (containerRef.value) {
+    const updateSize = () => {
+      if (!containerRef.value) return
+      viewWidth.value = Math.max(200, containerRef.value.clientWidth)
+      viewHeight.value = Math.max(200, containerRef.value.clientHeight)
+      scheduleDraw()
+      emitViewportDebounced()
+    }
+    updateSize()
+    resizeObserver = new ResizeObserver(updateSize)
+    resizeObserver.observe(containerRef.value)
+  }
+  // 监听暗/亮主题切换刷新色值缓存并重绘画布
+  themeObserver = new MutationObserver(() => {
+    refreshThemeColors()
+    scheduleDraw()
+  })
+  themeObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-theme'],
+  })
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeyDown)
+  if (rafId) cancelAnimationFrame(rafId)
+  if (viewportTimer !== null) window.clearTimeout(viewportTimer)
+  resizeObserver?.disconnect()
+  themeObserver?.disconnect()
+  for (const item of bitmapCache.values()) {
+    item.bitmap.close()
+  }
+  bitmapCache.clear()
+})
+
+watch(
+  () => [props.dimensionKey, props.tilesByZoom, props.showChunkGrid, props.previewVersion],
+  () => scheduleDraw(),
+  { deep: false },
+)
+
+// 统一响应任意相机变动（含拖拽、滚轮及父组件程序化跳转如标点飞行/居中/预览），防止悬停与跨层索引滞后
+watch(
+  () => [props.camera.centerX, props.camera.centerZ, props.camera.pxPerBlock],
+  () => {
+    scheduleDraw()
+    emitViewportDebounced()
+  },
+)
+
+watch(
+  () => props.dimensionKey,
+  () => {
+    openClusterId.value = null
+    for (const item of bitmapCache.values()) item.bitmap.close()
+    bitmapCache.clear()
+    emitViewportDebounced()
+    scheduleDraw()
+  },
+)
+
+// 视口内区块元数据更新时刷新悬停提示
+watch(
+  () => props.chunkMetaMap,
+  () => {
+    if (hoverState.value) {
+      const { cx, cz } = hoverState.value
+      hoverState.value = {
+        ...hoverState.value,
+        chunk: props.chunkMetaMap.get(chunkKey(cx, cz)) ?? null,
+      }
+    }
+    scheduleDraw()
+  },
+)
+</script>
+
+<template>
+  <div
+    ref="containerRef"
+    class="wm-canvas-wrap"
+    :class="{ 'is-picking': pickCoordMode }"
+    data-testid="worldmap-canvas-wrap"
+  >
+    <canvas
+      ref="canvasRef"
+      class="wm-canvas"
+      data-testid="worldmap-canvas"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointerleave="onPointerLeave"
+      @wheel="onWheel"
+    />
+
+    <!-- 标点覆盖层（靠近自动合并、缩放自动聚合、点击聚合可拆开看） -->
+    <div class="wm-waypoints-layer" aria-label="地图标点层">
+      <template v-for="item in mapMarkers" :key="item.id">
+        <button
+          v-if="item.kind === 'single'"
+          type="button"
+          class="wm-pin"
+          :class="`wm-pin--${item.waypoint.visibility}`"
+          :style="{ left: `${item.sx}px`, top: `${item.sy}px` }"
+          :data-testid="`map-pin-${item.waypoint.visibility}`"
+          @click.stop="selectWaypointFromPopover(item.waypoint)"
+        >
+          <span class="wm-pin__marker" :style="{ backgroundColor: item.waypoint.color }" />
+          <span class="wm-pin__label">
+            <span class="wm-pin__tag">{{ visibilityLabel(item.waypoint.visibility) }}</span>
+            <span class="wm-pin__name">{{ item.waypoint.name }}</span>
+          </span>
+        </button>
+
+        <button
+          v-else
+          type="button"
+          class="wm-cluster"
+          :class="{ 'is-open': openClusterId === item.id }"
+          :style="{ left: `${item.sx}px`, top: `${item.sy}px` }"
+          data-testid="map-cluster-pin"
+          @click.stop="toggleCluster(item)"
+        >
+          <span class="wm-cluster__dots">
+            <span
+              v-for="(c, i) in item.colors"
+              :key="i"
+              class="wm-cluster__dot"
+              :style="{ backgroundColor: c }"
+            />
+          </span>
+          <strong class="wm-cluster__count">{{ item.waypoints.length }} 个标点</strong>
+          <span v-if="item.counts.public > 0" class="wm-cluster__mini wm-cluster__mini--public">
+            公{{ item.counts.public }}
+          </span>
+          <span v-if="item.counts.personal > 0" class="wm-cluster__mini wm-cluster__mini--personal">
+            私{{ item.counts.personal }}
+          </span>
+          <span v-if="item.counts.shared > 0" class="wm-cluster__mini wm-cluster__mini--shared">
+            享{{ item.counts.shared }}
+          </span>
+        </button>
+      </template>
+    </div>
+
+    <!-- 点击聚合气泡后弹出的拆开清单（支持逐条选择或一键放大拆开） -->
+    <div
+      v-if="openCluster"
+      class="wm-cluster-popover"
+      :style="clusterPopoverStyle"
+      data-testid="cluster-popover"
+      @pointerenter="hoverState = null"
+      @click.stop
+    >
+      <div class="wm-cluster-popover__head">
+        <span>聚集标点 ({{ openCluster.waypoints.length }})</span>
+        <div class="wm-cluster-popover__actions">
+          <button
+            type="button"
+            class="wm-cluster-popover__zoom"
+            data-testid="btn-cluster-expand-zoom"
+            @click="expandClusterZoom(openCluster)"
+          >
+            {{ openCluster.isColocated ? '居中放大' : '放大拆开' }}
+          </button>
+          <button
+            type="button"
+            class="wm-cluster-popover__close"
+            aria-label="关闭"
+            @click="openClusterId = null"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+      <div class="wm-cluster-popover__list">
+        <button
+          v-for="wp in openCluster.waypoints"
+          :key="wp.id"
+          type="button"
+          class="wm-cluster-popover__item"
+          :data-testid="`cluster-item-${wp.visibility}`"
+          @click="selectWaypointFromPopover(wp)"
+        >
+          <span class="wm-pin__marker" :style="{ backgroundColor: wp.color }" />
+          <span class="wm-cluster-popover__info">
+            <span class="wm-cluster-popover__row">
+              <strong class="wm-cluster-popover__name">{{ wp.name }}</strong>
+              <span class="wm-pin__tag" :class="`wm-tag--${wp.visibility}`">
+                {{ visibilityLabel(wp.visibility) }}
+              </span>
+            </span>
+            <span class="wm-cluster-popover__sub wm-mono">
+              {{ wp.x }}, {{ wp.y }}, {{ wp.z }} · {{ wp.owner_name }}
+            </span>
+          </span>
+        </button>
+      </div>
+    </div>
+
+    <!-- 鼠标滑过贡献者与区块归属实时悬浮卡片 -->
+    <div
+      v-if="hoverState && !openCluster"
+      class="wm-hover-card"
+      :style="tooltipStyle"
+      data-testid="chunk-hover-tooltip"
+    >
+      <div class="wm-hover-card__coords">
+        <span>方块 {{ hoverState.bx }}, {{ hoverState.bz }}</span>
+        <span class="wm-hover-card__chunk">区块 ({{ hoverState.cx }}, {{ hoverState.cz }})</span>
+      </div>
+      <template v-if="hoverState.chunk">
+        <div class="wm-hover-card__contrib">
+          <span class="wm-hover-card__k">贡献者</span>
+          <strong class="wm-hover-card__v">{{ hoverState.chunk.contributor_name || '服务器存档' }}</strong>
+        </div>
+        <div
+          v-if="
+            hoverState.chunk.first_contributor_name &&
+            hoverState.chunk.first_contributor_name !== hoverState.chunk.contributor_name
+          "
+          class="wm-hover-card__row"
+        >
+          <span>首次点亮</span>
+          <span>{{ hoverState.chunk.first_contributor_name }}</span>
+        </div>
+        <div class="wm-hover-card__row">
+          <span>更新时间</span>
+          <span>{{ formatMapTime(hoverState.chunk.last_contributed_at) }}</span>
+        </div>
+        <div v-if="hoverState.chunk.tile_version" class="wm-hover-card__row">
+          <span>瓦片版本</span>
+          <span class="wm-mono">v{{ hoverState.chunk.tile_version }}</span>
+        </div>
+        <div v-if="hoverState.chunk.tile_file_path" class="wm-hover-card__path">
+          {{ hoverState.chunk.tile_file_path }}
+        </div>
+      </template>
+      <template v-else-if="hoverState.tileFallback">
+        <div class="wm-hover-card__contrib">
+          <span class="wm-hover-card__k">区域最近贡献</span>
+          <strong class="wm-hover-card__v">{{ hoverState.tileFallback.last_contributor_name || '服务器存档' }}</strong>
+        </div>
+        <div class="wm-hover-card__row">
+          <span>已点亮区块</span>
+          <span class="wm-mono">{{ hoverState.tileFallback.lit_chunk_count }} 块</span>
+        </div>
+        <div class="wm-hover-card__row">
+          <span>概览瓦片</span>
+          <span class="wm-mono">z{{ hoverState.tileFallback.z }} · v{{ hoverState.tileFallback.version_no }}</span>
+        </div>
+        <div class="wm-hover-card__fog">放大可查看逐区块精确贡献者</div>
+      </template>
+      <div v-else class="wm-hover-card__fog">未探索区块（战争迷雾）</div>
+    </div>
+
+    <!-- 左下角坐标与缩放 LOD 状态条 -->
+    <div class="wm-hud-bottom" data-testid="map-lod-hud">
+      <span class="wm-mono">
+        {{
+          hoverState
+            ? `X: ${hoverState.bx}  Z: ${hoverState.bz}  |  Chunk (${hoverState.cx}, ${hoverState.cz})`
+            : `中心 X: ${Math.round(camera.centerX)}  Z: ${Math.round(camera.centerZ)}`
+        }}
+      </span>
+      <span class="wm-mono">{{ detailLevelLabel(detailLevel) }} (z{{ activeZoom }}) · {{ camera.pxPerBlock.toFixed(2) }} px/格</span>
+      <span v-if="activeTileIndex.size > 0" class="wm-mono">本层 {{ activeTileIndex.size }} 瓦片</span>
+    </div>
+
+    <!-- 选点模式提示条 -->
+    <div v-if="pickCoordMode" class="wm-pick-banner">
+      点击地图任意位置以在该坐标新建标点（拖拽仍可平移）
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.wm-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--pch-bg);
+  user-select: none;
+}
+
+.wm-canvas-wrap.is-picking .wm-canvas {
+  cursor: crosshair;
+}
+
+.wm-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  touch-action: none;
+}
+
+.wm-canvas:active {
+  cursor: grabbing;
+}
+
+.wm-waypoints-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.wm-pin {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 5px;
+  border-radius: var(--pch-radius-sm);
+  border: 1px solid var(--pch-hairline-light);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text-strong);
+  font-size: var(--pch-text-xs);
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: var(--pch-shadow-panel);
+  transition: transform var(--pch-dur-fast) var(--pch-ease),
+    border-color var(--pch-dur-fast) var(--pch-ease);
+}
+
+.wm-pin:hover {
+  transform: translate(-50%, -50%) scale(1.06);
+  z-index: 20;
+}
+
+.wm-pin--public {
+  border-color: var(--pch-accent);
+}
+
+.wm-pin--personal {
+  border-color: var(--pch-redstone);
+  border-style: dashed;
+}
+
+.wm-pin--shared {
+  border-color: var(--pch-dirt);
+}
+
+.wm-pin__marker {
+  width: 9px;
+  height: 9px;
+  flex: 0 0 auto;
+  border: 1px solid var(--pch-bg);
+}
+
+.wm-pin--public .wm-pin__marker {
+  transform: rotate(45deg);
+}
+
+.wm-pin--personal .wm-pin__marker {
+  border-radius: 50%;
+}
+
+.wm-pin__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.wm-pin__tag {
+  font-size: var(--pch-text-2xs);
+  padding: 0 4px;
+  border-radius: 2px;
+  font-weight: 600;
+}
+
+.wm-pin--public .wm-pin__tag {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+}
+
+.wm-pin--personal .wm-pin__tag {
+  background-color: var(--pch-redstone-soft);
+  color: var(--pch-redstone);
+}
+
+.wm-pin--shared .wm-pin__tag {
+  background-color: var(--pch-dirt-soft);
+  color: var(--pch-text-strong);
+}
+
+.wm-pin__name {
+  font-weight: 500;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wm-cluster {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: var(--pch-radius-md);
+  border: 1.5px solid var(--pch-accent);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text-strong);
+  font-size: var(--pch-text-xs);
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: var(--pch-shadow-accent);
+  white-space: nowrap;
+  z-index: 10;
+  transition: transform var(--pch-dur-fast) var(--pch-ease);
+}
+
+.wm-cluster:hover,
+.wm-cluster.is-open {
+  transform: translate(-50%, -50%) scale(1.06);
+  z-index: 25;
+}
+
+.wm-cluster__dots {
+  display: inline-flex;
+  align-items: center;
+}
+
+.wm-cluster__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid var(--pch-bg-panel);
+  margin-left: -3px;
+}
+
+.wm-cluster__dot:first-child {
+  margin-left: 0;
+}
+
+.wm-cluster__count {
+  font-weight: 600;
+}
+
+.wm-cluster__mini {
+  font-size: var(--pch-text-2xs);
+  padding: 0 4px;
+  border-radius: 2px;
+  font-weight: 600;
+}
+
+.wm-cluster__mini--public,
+.wm-tag--public {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+}
+
+.wm-cluster__mini--personal,
+.wm-tag--personal {
+  background-color: var(--pch-redstone-soft);
+  color: var(--pch-redstone);
+}
+
+.wm-cluster__mini--shared,
+.wm-tag--shared {
+  background-color: var(--pch-dirt-soft);
+  color: var(--pch-text-strong);
+}
+
+.wm-cluster-popover {
+  position: absolute;
+  z-index: 35;
+  width: 268px;
+  border-radius: var(--pch-radius-md);
+  border: 1px solid var(--pch-hairline-light);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text);
+  box-shadow: var(--pch-shadow-panel);
+  overflow: hidden;
+}
+
+.wm-cluster-popover__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-raised);
+  font-size: var(--pch-text-xs);
+  font-weight: 600;
+  color: var(--pch-text-strong);
+}
+
+.wm-cluster-popover__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.wm-cluster-popover__zoom {
+  border: 1px solid var(--pch-accent);
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+  border-radius: var(--pch-radius-sm);
+  padding: 1px 7px;
+  font-size: var(--pch-text-2xs);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.wm-cluster-popover__close {
+  border: none;
+  background: none;
+  color: var(--pch-text-muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.wm-cluster-popover__list {
+  max-height: 210px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.wm-cluster-popover__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-bottom: 1px solid var(--pch-hairline);
+  background-color: transparent;
+  color: var(--pch-text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.wm-cluster-popover__item:last-child {
+  border-bottom: none;
+}
+
+.wm-cluster-popover__item:hover {
+  background-color: var(--pch-bg-raised);
+}
+
+.wm-cluster-popover__info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wm-cluster-popover__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.wm-cluster-popover__name {
+  font-size: var(--pch-text-xs);
+  color: var(--pch-text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-cluster-popover__sub {
+  font-size: var(--pch-text-2xs);
+  color: var(--pch-text-muted);
+}
+
+.wm-hover-card {
+  position: absolute;
+  z-index: 30;
+  pointer-events: none;
+  width: 248px;
+  padding: var(--pch-space-2) var(--pch-space-3);
+  border-radius: var(--pch-radius-md);
+  border: 1px solid var(--pch-hairline-light);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text);
+  box-shadow: var(--pch-shadow-panel);
+  font-size: var(--pch-text-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wm-hover-card__coords {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  font-family: var(--pch-font-mono);
+  color: var(--pch-text-strong);
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--pch-hairline);
+}
+
+.wm-hover-card__chunk {
+  color: var(--pch-text-muted);
+}
+
+.wm-hover-card__contrib {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--pch-space-2);
+}
+
+.wm-hover-card__k {
+  color: var(--pch-text-muted);
+}
+
+.wm-hover-card__v {
+  color: var(--pch-accent);
+  font-size: var(--pch-text-sm);
+}
+
+.wm-hover-card__row {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--pch-space-2);
+  color: var(--pch-text-muted);
+}
+
+.wm-hover-card__path {
+  margin-top: 2px;
+  padding: 2px 5px;
+  border-radius: var(--pch-radius-sm);
+  background-color: var(--pch-bg-raised);
+  color: var(--pch-text-muted);
+  font-family: var(--pch-font-mono);
+  font-size: var(--pch-text-2xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wm-hover-card__fog {
+  color: var(--pch-text-muted);
+}
+
+.wm-hud-bottom {
+  position: absolute;
+  left: var(--pch-space-3);
+  bottom: var(--pch-space-3);
+  z-index: 15;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--pch-space-3);
+  padding: 4px 10px;
+  border-radius: var(--pch-radius-sm);
+  border: 1px solid var(--pch-hairline);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+  pointer-events: none;
+}
+
+.wm-pick-banner {
+  position: absolute;
+  top: var(--pch-space-3);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 25;
+  padding: 6px 14px;
+  border-radius: var(--pch-radius-md);
+  border: 1px solid var(--pch-accent);
+  background-color: var(--pch-bg-panel);
+  color: var(--pch-accent);
+  font-size: var(--pch-text-xs);
+  font-weight: 500;
+  box-shadow: var(--pch-shadow-accent);
+}
+
+.wm-mono {
+  font-family: var(--pch-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+</style>
