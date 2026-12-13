@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -7,6 +7,7 @@ import {
   deleteWaypoint,
   getChunksMeta,
   getMapSettings,
+  getRenderProgress,
   getWorldsOverview,
   listTileVersions,
   listWaypoints,
@@ -19,6 +20,7 @@ import {
   updateWaypointSubscription,
   type ChunkAttribution,
   type DimensionSummary,
+  type RenderProgress,
   type RenderRunBrief,
   type TileEntry,
   type TileVersionEntry,
@@ -122,6 +124,37 @@ const WAYPOINT_ICONS = {
 // 管理员定时覆盖与渲染设置弹窗
 const settingsDialogOpen = ref(false)
 const renderingNow = ref(false)
+const renderProgress = ref<RenderProgress | null>(null)
+let renderPollTimer: number | null = null
+let lastPolledDoneTiles = 0
+
+const renderProgressPercent = computed(() => {
+  const p = renderProgress.value
+  if (!p) return 0
+  if (p.phase === 'completed') return 100
+  if (p.phase === 'pyramid') return 95
+  if (p.total_tiles <= 0) return p.running ? 5 : 0
+  return Math.min(94, Math.round((p.done_tiles / p.total_tiles) * 90) + 4)
+})
+
+const renderPhaseLabel = computed(() => {
+  const p = renderProgress.value
+  if (!p) return ''
+  switch (p.phase) {
+    case 'scanning':
+      return '正在扫描服务器 .mca 存档…'
+    case 'rendering':
+      return `正在分批渲染瓦片（${p.done_tiles} / ${p.total_tiles}）`
+    case 'pyramid':
+      return '正在汇总高层缩略金字塔…'
+    case 'completed':
+      return `渲染完成（${p.chunks_processed} 区块 · ${p.tiles_updated} 瓦片）`
+    case 'failed':
+      return `渲染失败：${p.error_message || '未知错误'}`
+    default:
+      return ''
+  }
+})
 const runningGc = ref(false)
 const savingSettings = ref(false)
 const storageStats = ref<WorldMapStorageStats | null>(null)
@@ -570,27 +603,80 @@ async function runManualGc(): Promise<void> {
   }
 }
 
+function stopRenderPoll(): void {
+  if (renderPollTimer !== null) {
+    window.clearInterval(renderPollTimer)
+    renderPollTimer = null
+  }
+}
+
+async function pollRenderProgressOnce(): Promise<void> {
+  if (!isAdmin.value) return
+  try {
+    const prog = await getRenderProgress()
+    renderProgress.value = prog
+    renderingNow.value = prog.running
+    if (prog.running) {
+      if (prog.done_tiles > lastPolledDoneTiles && prog.done_tiles - lastPolledDoneTiles >= 16) {
+        lastPolledDoneTiles = prog.done_tiles
+        void loadAll(false)
+      }
+      return
+    }
+    stopRenderPoll()
+    if (prog.phase === 'completed') {
+      ElMessage.success(
+        `渲染完成：处理 ${prog.chunks_processed} 区块，更新 ${prog.tiles_updated} 瓦片，新版本 +${prog.new_versions_created}`,
+      )
+      await loadAll(false)
+      if (settingsDialogOpen.value) {
+        const resp = await getMapSettings()
+        recentRuns.value = resp.recent_runs
+        storageStats.value = resp.storage_stats
+      }
+    } else if (prog.phase === 'failed') {
+      ElMessage.error(prog.error_message || '服务器渲染失败')
+    }
+  } catch {
+    // 轮询瞬态失败忽略，等待下一次
+  }
+}
+
+function startRenderPoll(): void {
+  stopRenderPoll()
+  lastPolledDoneTiles = renderProgress.value?.done_tiles ?? 0
+  renderPollTimer = window.setInterval(() => {
+    void pollRenderProgressOnce()
+  }, 1500)
+}
+
 async function runManualRender(): Promise<void> {
   renderingNow.value = true
   try {
-    const run = await triggerRenderNow({
+    await triggerRenderNow({
       dimension_key: currentDim.value,
       force: renderOpts.force,
       discover_from_world: renderOpts.discoverFromWorld,
+      background: true,
     })
-    ElMessage.success(
-      `渲染完成：处理 ${run.chunks_processed} 区块，更新 ${run.tiles_updated} 瓦片，新版本 +${run.new_versions_created}`,
-    )
-    await loadAll(false)
-    if (settingsDialogOpen.value) {
-      const resp = await getMapSettings()
-      recentRuns.value = resp.recent_runs
-      storageStats.value = resp.storage_stats
+    renderProgress.value = {
+      running: true,
+      phase: 'scanning',
+      current_dimension: currentDim.value,
+      total_tiles: 0,
+      done_tiles: 0,
+      chunks_processed: 0,
+      tiles_updated: 0,
+      new_versions_created: 0,
+      started_at: new Date().toISOString(),
+      finished_at: null,
+      error_message: null,
     }
-  } catch {
-    ElMessage.error('触发服务器渲染失败（请检查 MAP_DATA_ROOT 配置）')
-  } finally {
+    startRenderPoll()
+    void pollRenderProgressOnce()
+  } catch (e: unknown) {
     renderingNow.value = false
+    ElMessage.error(extractApiError(e) ?? '触发服务器渲染失败')
   }
 }
 
@@ -607,6 +693,21 @@ watch(currentDim, async () => {
 
 onMounted(() => {
   void loadAll(true)
+  if (isAdmin.value) {
+    void getRenderProgress()
+      .then((prog) => {
+        if (prog.running) {
+          renderProgress.value = prog
+          renderingNow.value = true
+          startRenderPoll()
+        }
+      })
+      .catch(() => {})
+  }
+})
+
+onBeforeUnmount(() => {
+  stopRenderPoll()
 })
 </script>
 
@@ -651,6 +752,19 @@ onMounted(() => {
       </div>
 
       <div class="wm-topbar__actions">
+        <div
+          v-if="renderProgress && renderProgress.running"
+          class="wm-render-progress-pill"
+          :title="renderPhaseLabel"
+        >
+          <span class="wm-render-progress-pill__label">{{ renderPhaseLabel }}</span>
+          <el-progress
+            :percentage="renderProgressPercent"
+            :stroke-width="6"
+            :show-text="false"
+            style="width: 96px"
+          />
+        </div>
         <el-button
           size="small"
           :type="pickCoordMode ? 'primary' : 'default'"
@@ -1098,8 +1212,29 @@ onMounted(() => {
           :loading="renderingNow"
           @click="runManualRender"
         >
-          立即执行渲染覆盖
+          {{ renderingNow ? '后台渲染中…' : '立即执行渲染覆盖' }}
         </el-button>
+        <div
+          v-if="renderProgress && renderProgress.phase !== 'idle'"
+          class="wm-manual-progress"
+        >
+          <div class="wm-manual-progress__text">
+            <span>{{ renderPhaseLabel }}</span>
+            <span class="wm-mono">{{ renderProgressPercent }}%</span>
+          </div>
+          <el-progress
+            :percentage="renderProgressPercent"
+            :status="
+              renderProgress.phase === 'completed'
+                ? 'success'
+                : renderProgress.phase === 'failed'
+                  ? 'exception'
+                  : undefined
+            "
+            :stroke-width="8"
+            :show-text="false"
+          />
+        </div>
       </div>
 
       <div v-if="recentRuns.length > 0" class="wm-runs">
@@ -1124,6 +1259,36 @@ onMounted(() => {
   min-height: 0;
   background-color: var(--pch-bg);
   color: var(--pch-text);
+}
+
+.wm-render-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgba(74, 222, 128, 0.12);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+  font-size: 12px;
+  color: var(--pch-text);
+}
+
+.wm-render-progress-pill__label {
+  white-space: nowrap;
+}
+
+.wm-manual-progress {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wm-manual-progress__text {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--pch-text-muted);
 }
 
 .wm-topbar {

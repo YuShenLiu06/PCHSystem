@@ -11,13 +11,20 @@ from app.models.user import WebAccount
 from app.repositories import worldmap_repo
 from app.schemas.worldmap import (
     RenderNowRequest,
+    RenderProgressResponse,
     RenderRunBrief,
     RenderSettingsResponse,
     WorldMapGcResponse,
     WorldMapSettings,
     WorldMapSettingsUpdate,
 )
-from app.services.worldmap.service import run_render_cycle, run_version_gc, scheduler
+from app.services.worldmap.service import (
+    get_render_progress,
+    run_render_cycle,
+    run_version_gc,
+    scheduler,
+    start_background_render,
+)
 from app.services.worldmap.storage import MapDataNotConfigured
 
 router = APIRouter()
@@ -64,6 +71,14 @@ async def post_render_now(
     session: AsyncSession = Depends(get_session),
 ) -> RenderRunBrief:
     try:
+        if body.background:
+            return start_background_render(
+                triggered_by_account_id=admin.id,
+                triggered_by_name=admin.display_name or admin.username,
+                dimension_key=body.dimension_key,
+                force=body.force,
+                discover_from_world=body.discover_from_world,
+            )
         return await run_render_cycle(
             session,
             trigger_reason="manual",
@@ -74,6 +89,17 @@ async def post_render_now(
         )
     except MapDataNotConfigured as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
+
+
+@router.get(
+    "/admin/render-progress",
+    response_model=RenderProgressResponse,
+    summary="查询当前服务器渲染实时进度（仅管理员）",
+)
+async def get_admin_render_progress(
+    _admin: WebAccount = Depends(require_role("admin")),
+) -> RenderProgressResponse:
+    return get_render_progress()
 
 
 @router.post(

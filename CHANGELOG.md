@@ -27,6 +27,64 @@
 
 ---
 
+## [pchsystem-v0.12.1] - 2026-12-14
+
+全服地图大规模渲染与传输优化。本次发布包含后端 `0.11.1` 和网页 `0.12.1`。
+
+### Added
+
+- 后端支持只读挂载服务端 `mods/` 目录（`MC_MODS_ROOT`），渲染时按需提取模组方块顶面贴图平均色并持久化缓存；未收录方块改用低饱和中性灰兜底。
+- 新增 `POST /v1/map/worlds/{dim_key}/tiles/batch` 批量打包下载瓦片端点（单次最多 64 张无压缩 ZIP），以及 `GET /v1/map/admin/render-progress` 实时渲染进度接口。
+- 网页地图管理面板与顶部工具条新增后台异步渲染实时进度条，支持边渲染边分批刷新画布。
+
+### Changed
+
+- 后端全量/周期渲染改为按「未渲染优先 → 最久未渲染优先」公平排队，每 32 张 `z0` 瓦片独立提交事务，整维度完成后统一重建高层金字塔 `z-2 .. z-4`。
+- 网页瓦片请求携带 `?h=<content_hash>` 配合后端 `immutable` 响应头，未变瓦片跨刷新直读浏览器磁盘缓存；画布新增 6 并发视口裁剪队列防止拖拽缩放风暴。
+
+### Fixed
+
+- 修复全量扫描大量已生成区块时触发 PostgreSQL 单条 SQL 32,767 参数上限导致 500 报错的问题，并修正前端错误提示掩盖真实报错详情的问题。
+- 修复分批渲染中途失败残留僵尸 `running` 记录以及地图组件卸载/切维未清理瓦片队列的问题。
+
+---
+
+## [backend-v0.11.1] - 2026-12-14
+
+### Added
+
+- 支持通过 `MC_MODS_ROOT` 按需按命名空间扫描 `mods/*.jar` 提取模组方块顶面颜色并缓存至 `MAP_DATA_ROOT/block_colors.json`（含负缓存与目录指纹失效）。
+- 新增 `POST /v1/map/worlds/{dim_key}/tiles/batch` 批量瓦片打包下载与 `GET /v1/map/admin/render-progress` 实时渲染进度接口；`POST /v1/map/admin/render-now` 支持 `background: true` 后台异步触发。
+- `GET /v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}.png` 支持 `?h=<content_hash>` 命中时返回 `Cache-Control: private, max-age=31536000, immutable`。
+
+### Changed
+
+- `run_render_cycle` 改为公平排队（未渲染优先 → 最久未渲染优先）+ 每 32 张 `z0` 瓦片分批提交，整维度结束后统一重建 `z-2 .. z-4`；未收录方块兜底色改为低饱和中性灰。
+
+### Fixed
+
+- `report_lit_chunks` 改为按 4,000 坐标分批查询与每 2,000 条分批 `flush()`，解决大存档扫描触发 PostgreSQL 32,767 参数上限报错。
+- 分批渲染中途失败时原地标记已提交 `MapRenderRun` 为 `failed` 并保留进度。
+
+---
+
+## [frontend-v0.12.1] - 2026-12-14
+
+### Added
+
+- 全服地图管理弹窗与顶部工具条新增后台渲染实时进度条（每 1.5s 轮询并自动刷新已出图批次）。
+
+### Changed
+
+- `fetchTileBlob` 附加 `?h=${content_hash}` 利用浏览器磁盘强缓存；`MapCanvas` 瓦片加载增加 6 并发视口裁剪队列。
+
+### Fixed
+
+- 修复 `MapCanvas` 卸载与切换维度时未清理待拉队列导致的后台残留请求与 `ImageBitmap` 显存泄漏。
+- 修复手动触发渲染失败时错误提示写死误导文案的问题。
+
+---
+
 ## [pchsystem-v0.12.0] - 2026-12-13
 
 全服地图接入网页与游戏。本次发布包含后端 `0.11.0` 和网页 `0.12.0`。游戏客户端使用服务器通过 AutoModpack 分发的 Fabric VoxelMap `1.20.1-1.17.2`。

@@ -117,6 +117,7 @@ def test_paths_present():
         "/v1/map/waypoints/sync",
         "/v1/map/settings",
         "/v1/map/admin/render-now",
+        "/v1/map/admin/render-progress",
         "/v1/map/admin/gc-now",
     ]:
         assert p in paths, f"missing {p}"

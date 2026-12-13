@@ -31,6 +31,7 @@ from app.models.worldmap import LitChunk, MapDimension, MapRenderRun, MapTile, M
 from app.repositories import worldmap_repo
 from app.schemas.worldmap import (
     ChunkReportItem,
+    RenderProgressResponse,
     RenderRunBrief,
     TileRollbackResponse,
     TileTriggerReason,
@@ -365,6 +366,65 @@ async def _rebuild_pyramid_ancestors(
 
 RENDER_BATCH_SIZE = 32
 
+_RENDER_PROGRESS = RenderProgressResponse()
+_BACKGROUND_RENDER_TASK: Optional[asyncio.Task[None]] = None
+
+
+def get_render_progress() -> RenderProgressResponse:
+    """返回当前进程内实时渲染进度快照。"""
+    return _RENDER_PROGRESS.model_copy()
+
+
+def start_background_render(
+    *,
+    triggered_by_account_id: Optional[int] = None,
+    triggered_by_name: Optional[str] = None,
+    dimension_key: Optional[str] = None,
+    force: bool = False,
+    discover_from_world: bool = False,
+) -> RenderRunBrief:
+    """异步在后台启动一次手动渲染并立即返回运行态（防止大存档 30s HTTP 超时）。"""
+    global _BACKGROUND_RENDER_TASK, _RENDER_PROGRESS
+    settings = get_settings()
+    if not settings.map_data_root or not settings.map_data_root.strip():
+        raise MapDataNotConfigured("map_data_root is not configured")
+
+    now = _now_utc()
+    if _BACKGROUND_RENDER_TASK is None or _BACKGROUND_RENDER_TASK.done():
+        _RENDER_PROGRESS = RenderProgressResponse(
+            running=True,
+            phase="scanning",
+            current_dimension=dimension_key,
+            started_at=now,
+        )
+
+        async def _runner() -> None:
+            try:
+                async with async_session_factory() as bg_session:
+                    await run_render_cycle(
+                        bg_session,
+                        trigger_reason="manual",
+                        triggered_by_account_id=triggered_by_account_id,
+                        dimension_key=dimension_key,
+                        force=force,
+                        discover_from_world=discover_from_world,
+                    )
+            except Exception as exc:
+                logger.warning("background worldmap render failed: %s", exc)
+
+        _BACKGROUND_RENDER_TASK = asyncio.create_task(_runner(), name="worldmap-manual-render")
+
+    return RenderRunBrief(
+        id=0,
+        trigger_reason="manual",
+        status="running",
+        triggered_by_name=triggered_by_name,
+        chunks_processed=_RENDER_PROGRESS.chunks_processed,
+        tiles_updated=_RENDER_PROGRESS.tiles_updated,
+        new_versions_created=_RENDER_PROGRESS.new_versions_created,
+        started_at=_RENDER_PROGRESS.started_at or now,
+    )
+
 
 async def run_render_cycle(
     session: AsyncSession,
@@ -383,7 +443,14 @@ async def run_render_cycle(
     effective_batch_size = max(1, batch_size)
 
     async with _CYCLE_LOCK:
+        global _RENDER_PROGRESS
         run_started = _now_utc()
+        _RENDER_PROGRESS = RenderProgressResponse(
+            running=True,
+            phase="scanning",
+            current_dimension=dimension_key,
+            started_at=run_started,
+        )
         run_row = MapRenderRun(
             trigger_reason=trigger_reason,
             status="running",
@@ -409,6 +476,8 @@ async def run_render_cycle(
             dim_refs = [(d.id, d.dimension_key) for d in dims]
 
             for dim_id, dim_key in dim_refs:
+                _RENDER_PROGRESS.current_dimension = dim_key
+                _RENDER_PROGRESS.phase = "scanning"
                 # 1. 可选：管理员从服务器世界 .mca 主动发现已生成区块并点亮
                 if discover_from_world and settings.mc_world_root:
                     world_chunks = await asyncio.to_thread(
@@ -499,6 +568,8 @@ async def run_render_cycle(
                     return (1, oldest_rendered, tile_key[0], tile_key[1])
 
                 ordered_dirty_tiles = sorted(dirty_tiles, key=_tile_fair_sort_key)
+                _RENDER_PROGRESS.phase = "rendering"
+                _RENDER_PROGRESS.total_tiles += len(ordered_dirty_tiles)
                 dim_updated_z1: set[tuple[int, int]] = set()
                 dim_latest_contributor: Optional[int] = triggered_by_account_id
                 dim_latest_ts = run_started
@@ -606,6 +677,10 @@ async def run_render_cycle(
                         total_tiles_updated += 1
                         if ver_created:
                             total_versions_created += 1
+                        _RENDER_PROGRESS.done_tiles += 1
+                        _RENDER_PROGRESS.chunks_processed = total_chunks_processed
+                        _RENDER_PROGRESS.tiles_updated = total_tiles_updated
+                        _RENDER_PROGRESS.new_versions_created = total_versions_created
                         updated_z0.add((tx, ty))
                         if tile_contributor is not None:
                             latest_dim_contributor = tile_contributor  # type: ignore[assignment]
@@ -652,6 +727,7 @@ async def run_render_cycle(
 
                 # 5. 整维度全部批次落盘后，统一重建一次高层金字塔 z-2 .. z-4，避免反复重写顶层版本
                 if dim_updated_z1:
+                    _RENDER_PROGRESS.phase = "pyramid"
                     batch_created_files = []
                     batch_obsolete = set()
                     dim_obj = await worldmap_repo.get_dimension_by_key(session, dim_key)
@@ -683,13 +759,20 @@ async def run_render_cycle(
                             )
 
             final_run = await session.get(MapRenderRun, run_row_id)
+            finished_at = _now_utc()
             if final_run is not None:
                 final_run.status = "completed"
                 final_run.chunks_processed = total_chunks_processed
                 final_run.tiles_updated = total_tiles_updated
                 final_run.new_versions_created = total_versions_created
-                final_run.finished_at = _now_utc()
+                final_run.finished_at = finished_at
             await session.commit()
+            _RENDER_PROGRESS.running = False
+            _RENDER_PROGRESS.phase = "completed"
+            _RENDER_PROGRESS.chunks_processed = total_chunks_processed
+            _RENDER_PROGRESS.tiles_updated = total_tiles_updated
+            _RENDER_PROGRESS.new_versions_created = total_versions_created
+            _RENDER_PROGRESS.finished_at = finished_at
 
         except Exception as exc:
             await session.rollback()
@@ -699,6 +782,11 @@ async def run_render_cycle(
                 except Exception:
                     logger.warning("cleanup orphan tile failed: %s", rel_path)
             logger.exception("worldmap render cycle failed: %s", exc)
+            failed_at = _now_utc()
+            _RENDER_PROGRESS.running = False
+            _RENDER_PROGRESS.phase = "failed"
+            _RENDER_PROGRESS.error_message = str(exc)[:500]
+            _RENDER_PROGRESS.finished_at = failed_at
             # 若前序批次已提交过 run_row，原地更新为 failed 并保留累计进度，避免残留僵尸 running 行
             existing_run = await session.get(MapRenderRun, run_row_id)
             if existing_run is not None:

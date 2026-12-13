@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HTCMC PCHSystem",
-    "version": "0.10.2"
+    "version": "0.11.1"
   },
   "paths": {
     "/healthz": {
@@ -4753,7 +4753,8 @@
                 "$ref": "#/components/schemas/RenderNowRequest",
                 "default": {
                   "force": false,
-                  "discover_from_world": false
+                  "discover_from_world": false,
+                  "background": false
                 }
               }
             }
@@ -4776,6 +4777,32 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/admin/render-progress": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "查询当前服务器渲染实时进度（仅管理员）",
+        "operationId": "get_admin_render_progress_v1_map_admin_render_progress_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderProgressResponse"
                 }
               }
             }
@@ -7129,10 +7156,110 @@
             "type": "boolean",
             "title": "Discover From World",
             "default": false
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "type": "object",
         "title": "RenderNowRequest"
+      },
+      "RenderProgressResponse": {
+        "properties": {
+          "running": {
+            "type": "boolean",
+            "title": "Running",
+            "default": false
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "scanning",
+              "rendering",
+              "pyramid",
+              "completed",
+              "failed"
+            ],
+            "title": "Phase",
+            "default": "idle"
+          },
+          "current_dimension": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Dimension"
+          },
+          "total_tiles": {
+            "type": "integer",
+            "title": "Total Tiles",
+            "default": 0
+          },
+          "done_tiles": {
+            "type": "integer",
+            "title": "Done Tiles",
+            "default": 0
+          },
+          "chunks_processed": {
+            "type": "integer",
+            "title": "Chunks Processed",
+            "default": 0
+          },
+          "tiles_updated": {
+            "type": "integer",
+            "title": "Tiles Updated",
+            "default": 0
+          },
+          "new_versions_created": {
+            "type": "integer",
+            "title": "New Versions Created",
+            "default": 0
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          }
+        },
+        "type": "object",
+        "title": "RenderProgressResponse"
       },
       "RenderRunBrief": {
         "properties": {

@@ -355,19 +355,26 @@ async def report_lit_chunks(
         )
     ).scalar_one()
 
-    existing_rows = (
-        await session.execute(
-            select(LitChunk).where(
-                LitChunk.dimension_id == dim.id,
-                tuple_(LitChunk.cx, LitChunk.cz).in_(coords),
+    # PostgreSQL / asyncpg 单条 SQL 绑定参数上限 32,767；每坐标占 2 参数，按 4000 坐标分批查询防超限
+    existing_map: dict[tuple[int, int], LitChunk] = {}
+    _COORD_QUERY_BATCH = 4000
+    for i in range(0, len(coords), _COORD_QUERY_BATCH):
+        chunk_coords = coords[i : i + _COORD_QUERY_BATCH]
+        batch_rows = (
+            await session.execute(
+                select(LitChunk).where(
+                    LitChunk.dimension_id == dim.id,
+                    tuple_(LitChunk.cx, LitChunk.cz).in_(chunk_coords),
+                )
             )
-        )
-    ).scalars().all()
-    existing_map = {(r.cx, r.cz): r for r in existing_rows}
+        ).scalars().all()
+        for r in batch_rows:
+            existing_map[(r.cx, r.cz)] = r
 
     newly_lit = 0
     updated_latest = 0
     ignored_older = 0
+    pending_inserts = 0
 
     next_rev = dim_locked.head_revision + 1
     changed = False
@@ -391,11 +398,15 @@ async def report_lit_chunks(
                 )
             )
             newly_lit += 1
+            pending_inserts += 1
             changed = True
             dim_locked.min_cx = cx if dim_locked.min_cx is None else min(dim_locked.min_cx, cx)
             dim_locked.max_cx = cx if dim_locked.max_cx is None else max(dim_locked.max_cx, cx)
             dim_locked.min_cz = cz if dim_locked.min_cz is None else min(dim_locked.min_cz, cz)
             dim_locked.max_cz = cz if dim_locked.max_cz is None else max(dim_locked.max_cz, cz)
+            if pending_inserts >= 2000:
+                await session.flush()
+                pending_inserts = 0
         elif ts > row.last_contributed_at:
             row.last_contributed_at = ts
             if account_id is not None:
