@@ -7,7 +7,9 @@ name = "pchsystem-backend"
 version = "0.11.0"
 requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.110",
+  # FastAPI 和 Pydantic 共同生成冻结的 OpenAPI。升级时应重新生成并核对工件。
+  "fastapi==0.141.1",
+  "pydantic==2.13.5",
   "uvicorn[standard]>=0.27",
   "sqlalchemy[asyncio]>=2.0",
   "asyncpg>=0.29",
