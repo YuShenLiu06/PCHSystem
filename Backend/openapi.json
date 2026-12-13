@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HTCMC PCHSystem",
-    "version": "0.11.0"
+    "version": "0.11.1"
   },
   "paths": {
     "/healthz": {
@@ -3772,8 +3772,86 @@
               ],
               "title": "Format"
             }
+          },
+          {
+            "name": "h",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "H"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/tiles/batch": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "批量打包下载多张瓦片 PNG（无压缩 ZIP，单次最多 64 张）",
+        "operationId": "post_tiles_batch_v1_map_worlds__dim_key__tiles_batch_post",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TileBatchRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -4675,7 +4753,8 @@
                 "$ref": "#/components/schemas/RenderNowRequest",
                 "default": {
                   "force": false,
-                  "discover_from_world": false
+                  "discover_from_world": false,
+                  "background": false
                 }
               }
             }
@@ -4698,6 +4777,32 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
+    "/v1/map/admin/render-progress": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "查询当前服务器渲染实时进度（仅管理员）",
+        "operationId": "get_admin_render_progress_v1_map_admin_render_progress_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenderProgressResponse"
                 }
               }
             }
@@ -7051,10 +7156,110 @@
             "type": "boolean",
             "title": "Discover From World",
             "default": false
+          },
+          "background": {
+            "type": "boolean",
+            "title": "Background",
+            "default": false
           }
         },
         "type": "object",
         "title": "RenderNowRequest"
+      },
+      "RenderProgressResponse": {
+        "properties": {
+          "running": {
+            "type": "boolean",
+            "title": "Running",
+            "default": false
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "scanning",
+              "rendering",
+              "pyramid",
+              "completed",
+              "failed"
+            ],
+            "title": "Phase",
+            "default": "idle"
+          },
+          "current_dimension": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Dimension"
+          },
+          "total_tiles": {
+            "type": "integer",
+            "title": "Total Tiles",
+            "default": 0
+          },
+          "done_tiles": {
+            "type": "integer",
+            "title": "Done Tiles",
+            "default": 0
+          },
+          "chunks_processed": {
+            "type": "integer",
+            "title": "Chunks Processed",
+            "default": 0
+          },
+          "tiles_updated": {
+            "type": "integer",
+            "title": "Tiles Updated",
+            "default": 0
+          },
+          "new_versions_created": {
+            "type": "integer",
+            "title": "New Versions Created",
+            "default": 0
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          }
+        },
+        "type": "object",
+        "title": "RenderProgressResponse"
       },
       "RenderRunBrief": {
         "properties": {
@@ -8569,6 +8774,49 @@
           "waypoint_writes_enabled"
         ],
         "title": "SyncManifestResponse"
+      },
+      "TileBatchCoord": {
+        "properties": {
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tx",
+          "ty"
+        ],
+        "title": "TileBatchCoord"
+      },
+      "TileBatchRequest": {
+        "properties": {
+          "z": {
+            "type": "integer",
+            "maximum": 0.0,
+            "minimum": -4.0,
+            "title": "Z",
+            "default": 0
+          },
+          "tiles": {
+            "items": {
+              "$ref": "#/components/schemas/TileBatchCoord"
+            },
+            "type": "array",
+            "maxItems": 64,
+            "minItems": 1,
+            "title": "Tiles"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tiles"
+        ],
+        "title": "TileBatchRequest"
       },
       "TileEntry": {
         "properties": {

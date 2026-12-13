@@ -211,11 +211,15 @@ export async function fetchTileBlob(
   tx: number,
   ty: number,
   versionNo?: number,
+  contentHash?: string,
 ): Promise<Blob> {
+  const params: Record<string, string | number> = {}
+  if (versionNo !== undefined) params.version = versionNo
+  if (contentHash) params.h = contentHash
   const { data } = await http.get<Blob>(
     `/v1/map/worlds/${encodeURIComponent(dimKey)}/tiles/${z}/${tx}/${ty}.png`,
     {
-      params: versionNo !== undefined ? { version: versionNo } : undefined,
+      params: Object.keys(params).length > 0 ? params : undefined,
       headers: { Accept: 'image/webp,image/png,*/*' },
       responseType: 'blob',
     },
@@ -311,12 +315,32 @@ export async function updateMapSettings(
   return data
 }
 
+export interface RenderProgress {
+  running: boolean
+  phase: 'idle' | 'scanning' | 'rendering' | 'pyramid' | 'completed' | 'failed'
+  current_dimension: string | null
+  total_tiles: number
+  done_tiles: number
+  chunks_processed: number
+  tiles_updated: number
+  new_versions_created: number
+  started_at: string | null
+  finished_at: string | null
+  error_message: string | null
+}
+
 export async function triggerRenderNow(payload?: {
   dimension_key?: string
   force?: boolean
   discover_from_world?: boolean
+  background?: boolean
 }): Promise<RenderRunBrief> {
   const { data } = await http.post<RenderRunBrief>('/v1/map/admin/render-now', payload ?? {})
+  return data
+}
+
+export async function getRenderProgress(): Promise<RenderProgress> {
+  const { data } = await http.get<RenderProgress>('/v1/map/admin/render-progress')
   return data
 }
 

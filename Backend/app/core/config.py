@@ -67,6 +67,9 @@ class Settings(BaseSettings):
     # 可选：Minecraft 服务端世界存档根目录（含 region/*.mca、DIM-1/region/*.mca、DIM1/region/*.mca）。
     # 后端从该目录只读解析已点亮区块的 2D 表面并生成瓦片；空串 = 未挂世界目录。
     mc_world_root: str = ""
+    # 可选：Minecraft 服务端 mods/ 只读目录（遇到未知模组方块时按需从对应 JAR 提取顶面贴图平均色，
+    # 结果持久化到 MAP_DATA_ROOT/block_colors.json；空串 = 不扫描 JAR）。
+    mc_mods_root: str = ""
     # 全服世界地图运行时默认开关（system.settings worldmap.* 无值时回退）：
     worldmap_sync_enabled: bool = True
     worldmap_auto_render_enabled: bool = True

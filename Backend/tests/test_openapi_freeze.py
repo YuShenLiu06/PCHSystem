@@ -106,6 +106,7 @@ def test_paths_present():
         "/v1/map/worlds",
         "/v1/map/worlds/{dim_key}/tiles",
         "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}.png",
+        "/v1/map/worlds/{dim_key}/tiles/batch",
         "/v1/map/worlds/{dim_key}/chunks/meta",
         "/v1/map/worlds/{dim_key}/versions",
         "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}/rollback",
@@ -116,6 +117,7 @@ def test_paths_present():
         "/v1/map/waypoints/sync",
         "/v1/map/settings",
         "/v1/map/admin/render-now",
+        "/v1/map/admin/render-progress",
         "/v1/map/admin/gc-now",
     ]:
         assert p in paths, f"missing {p}"

@@ -118,6 +118,16 @@ class TileListResponse(BaseModel):
     tiles: list[TileEntry]
 
 
+class TileBatchCoord(BaseModel):
+    tx: int
+    ty: int
+
+
+class TileBatchRequest(BaseModel):
+    z: int = Field(default=0, ge=-4, le=0)
+    tiles: list[TileBatchCoord] = Field(..., min_length=1, max_length=64)
+
+
 class ChunkAttribution(BaseModel):
     cx: int
     cz: int
@@ -355,6 +365,7 @@ class RenderNowRequest(BaseModel):
     dimension_key: Optional[str] = None
     force: bool = False
     discover_from_world: bool = False
+    background: bool = False
 
     @field_validator("dimension_key")
     @classmethod
@@ -362,6 +373,20 @@ class RenderNowRequest(BaseModel):
         if v is None or not v.strip():
             return None
         return normalize_dimension_key(v)
+
+
+class RenderProgressResponse(BaseModel):
+    running: bool = False
+    phase: Literal["idle", "scanning", "rendering", "pyramid", "completed", "failed"] = "idle"
+    current_dimension: Optional[str] = None
+    total_tiles: int = 0
+    done_tiles: int = 0
+    chunks_processed: int = 0
+    tiles_updated: int = 0
+    new_versions_created: int = 0
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    error_message: Optional[str] = None
 
 
 class RenderSettingsResponse(BaseModel):

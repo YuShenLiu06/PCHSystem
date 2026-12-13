@@ -72,6 +72,28 @@ const inflightTiles = new Set<string>()
 const failedTilesUntil = new Map<string, number>()
 const MAX_CACHED_TILES = 160
 const FAILED_TILE_COOLDOWN_MS = 5000
+const MAX_CONCURRENT_TILE_FETCHES = 6
+
+interface TileFetchTask {
+  key: string
+  dim: string
+  z: number
+  tx: number
+  ty: number
+  versionNo?: number
+  contentHash?: string
+}
+
+const pendingTileQueue = new Map<string, TileFetchTask>()
+let isUnmounted = false
+let latestViewport: {
+  dim: string
+  z: number
+  minTx: number
+  maxTx: number
+  minTy: number
+  maxTy: number
+} | null = null
 
 // 拖拽状态
 let dragging = false
@@ -183,36 +205,82 @@ function evictIfNeeded(): void {
   }
 }
 
-async function ensureTileLoaded(
+function isTileStillVisible(task: TileFetchTask): boolean {
+  if (!latestViewport) return false
+  return (
+    task.dim === latestViewport.dim &&
+    task.z === latestViewport.z &&
+    task.tx >= latestViewport.minTx &&
+    task.tx <= latestViewport.maxTx &&
+    task.ty >= latestViewport.minTy &&
+    task.ty <= latestViewport.maxTy
+  )
+}
+
+function drainTileQueue(): void {
+  if (isUnmounted) return
+  while (inflightTiles.size < MAX_CONCURRENT_TILE_FETCHES && pendingTileQueue.size > 0) {
+    const firstEntry = pendingTileQueue.entries().next().value as
+      | [string, TileFetchTask]
+      | undefined
+    if (!firstEntry) break
+    const [key, task] = firstEntry
+    pendingTileQueue.delete(key)
+
+    if (bitmapCache.has(key) || inflightTiles.has(key)) continue
+    if (!isTileStillVisible(task)) continue
+    const cooldownUntil = failedTilesUntil.get(key)
+    if (cooldownUntil !== undefined && Date.now() < cooldownUntil) continue
+
+    inflightTiles.add(key)
+    void (async () => {
+      try {
+        const blob = await fetchTileBlob(
+          task.dim,
+          task.z,
+          task.tx,
+          task.ty,
+          task.versionNo,
+          task.contentHash,
+        )
+        if (isUnmounted || task.dim !== props.dimensionKey) return
+        const bitmap = await createImageBitmap(blob)
+        if (isUnmounted || task.dim !== props.dimensionKey) {
+          bitmap.close()
+          return
+        }
+        failedTilesUntil.delete(key)
+        bitmapCache.set(key, { bitmap })
+        evictIfNeeded()
+        scheduleDraw()
+      } catch {
+        // 失败后短暂退避，防止 401/404/断网时随鼠标移动疯狂重发请求
+        if (!isUnmounted) {
+          failedTilesUntil.set(key, Date.now() + FAILED_TILE_COOLDOWN_MS)
+        }
+      } finally {
+        inflightTiles.delete(key)
+        if (!isUnmounted) drainTileQueue()
+      }
+    })()
+  }
+}
+
+function ensureTileLoaded(
   dim: string,
   z: number,
   tx: number,
   ty: number,
   tag: string,
   versionNo?: number,
-): Promise<void> {
+  contentHash?: string,
+): void {
   const key = cacheKey(dim, z, tx, ty, tag)
-  if (bitmapCache.has(key) || inflightTiles.has(key)) return
+  if (bitmapCache.has(key) || inflightTiles.has(key) || pendingTileQueue.has(key)) return
   const cooldownUntil = failedTilesUntil.get(key)
   if (cooldownUntil !== undefined && Date.now() < cooldownUntil) return
-  inflightTiles.add(key)
-  try {
-    const blob = await fetchTileBlob(dim, z, tx, ty, versionNo)
-    const bitmap = await createImageBitmap(blob)
-    if (dim !== props.dimensionKey) {
-      bitmap.close()
-      return
-    }
-    failedTilesUntil.delete(key)
-    bitmapCache.set(key, { bitmap })
-    evictIfNeeded()
-    scheduleDraw()
-  } catch {
-    // 失败后短暂退避，防止 401/404/断网时随鼠标移动疯狂重发请求
-    failedTilesUntil.set(key, Date.now() + FAILED_TILE_COOLDOWN_MS)
-  } finally {
-    inflightTiles.delete(key)
-  }
+  pendingTileQueue.set(key, { key, dim, z, tx, ty, versionNo, contentHash })
+  drainTileQueue()
 }
 
 let rafId = 0
@@ -281,6 +349,7 @@ function drawCanvas(): void {
   const minTy = Math.floor(tl.bz / span)
   const maxTy = Math.floor(br.bz / span)
   const pxSpan = span * props.camera.pxPerBlock
+  latestViewport = { dim: props.dimensionKey, z: drawZ, minTx, maxTx, minTy, maxTy }
 
   const tileMap = tileMapsByZoom.value[drawZ] ?? new Map<string, TileEntry>()
 
@@ -355,13 +424,14 @@ function drawCanvas(): void {
               }
             }
           }
-          void ensureTileLoaded(
+          ensureTileLoaded(
             props.dimensionKey,
             drawZ,
             tx,
             ty,
             tag,
             isPreviewTarget ? props.previewVersion!.version_no : undefined,
+            isPreviewTarget ? undefined : entry.content_hash,
           )
         }
 
@@ -635,6 +705,9 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  pendingTileQueue.clear()
+  latestViewport = null
   window.removeEventListener('keydown', onKeyDown)
   if (rafId) cancelAnimationFrame(rafId)
   if (viewportTimer !== null) window.clearTimeout(viewportTimer)
@@ -665,6 +738,8 @@ watch(
   () => props.dimensionKey,
   () => {
     openClusterId.value = null
+    pendingTileQueue.clear()
+    latestViewport = null
     for (const item of bitmapCache.values()) item.bitmap.close()
     bitmapCache.clear()
     emitViewportDebounced()
