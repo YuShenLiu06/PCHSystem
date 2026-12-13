@@ -270,13 +270,15 @@ async def _rebuild_pyramid_ancestors(
     obsolete_candidates: set[str],
     enable_pixel_delta: bool = True,
     note: Optional[str] = None,
+    start_child_z: int = 0,
+    stop_parent_z: int = PYRAMID_MIN_Z,
 ) -> tuple[int, int]:
-    """根据本轮变更的 ``z0`` 坐标，逐级更新 ``z-1 .. PYRAMID_MIN_Z`` 父级瓦片。"""
+    """根据本轮变更的 ``start_child_z`` 坐标，逐级更新至 ``stop_parent_z`` 父级瓦片。"""
     tiles_updated = 0
     versions_created = 0
     current_level_coords = set(updated_z0_coords)
 
-    for child_z in range(0, PYRAMID_MIN_Z, -1):
+    for child_z in range(start_child_z, stop_parent_z, -1):
         parent_z = child_z - 1
         parent_coords = {(tx >> 1, ty >> 1) for tx, ty in current_level_coords}
         if not parent_coords:
@@ -361,6 +363,9 @@ async def _rebuild_pyramid_ancestors(
     return tiles_updated, versions_created
 
 
+RENDER_BATCH_SIZE = 32
+
+
 async def run_render_cycle(
     session: AsyncSession,
     *,
@@ -369,11 +374,13 @@ async def run_render_cycle(
     dimension_key: Optional[str] = None,
     force: bool = False,
     discover_from_world: bool = False,
+    batch_size: int = RENDER_BATCH_SIZE,
 ) -> RenderRunBrief:
-    """执行一次全服地图渲染与按最新时间覆盖周期。"""
+    """执行一次全服地图渲染与按最新时间覆盖周期（公平排队 + 分批提交防锁死与热点饥饿）。"""
     settings = get_settings()
     if not settings.map_data_root or not settings.map_data_root.strip():
         raise MapDataNotConfigured("map_data_root is not configured")
+    effective_batch_size = max(1, batch_size)
 
     async with _CYCLE_LOCK:
         run_started = _now_utc()
@@ -385,9 +392,9 @@ async def run_render_cycle(
         )
         session.add(run_row)
         await session.flush()
+        run_row_id = run_row.id
 
-        created_files: list[str] = []
-        obsolete_candidates: set[str] = set()
+        batch_created_files: list[str] = []
         total_chunks_processed = 0
         total_tiles_updated = 0
         total_versions_created = 0
@@ -399,14 +406,15 @@ async def run_render_cycle(
                 if dimension_key
                 else await worldmap_repo.ensure_default_dimensions(session)
             )
+            dim_refs = [(d.id, d.dimension_key) for d in dims]
 
-            for dim in dims:
+            for dim_id, dim_key in dim_refs:
                 # 1. 可选：管理员从服务器世界 .mca 主动发现已生成区块并点亮
                 if discover_from_world and settings.mc_world_root:
                     world_chunks = await asyncio.to_thread(
                         list_available_world_chunks,
                         settings.mc_world_root,
-                        dim.dimension_key,
+                        dim_key,
                     )
                     if world_chunks:
                         items = [
@@ -415,14 +423,14 @@ async def run_render_cycle(
                         ]
                         await worldmap_repo.report_lit_chunks(
                             session,
-                            dim.dimension_key,
+                            dim_key,
                             triggered_by_account_id,
                             items,
                         )
 
                 all_lit = (
                     await session.execute(
-                        select(LitChunk).where(LitChunk.dimension_id == dim.id)
+                        select(LitChunk).where(LitChunk.dimension_id == dim_id)
                     )
                 ).scalars().all()
                 if not all_lit:
@@ -437,7 +445,7 @@ async def run_render_cycle(
                         stale_mca = await asyncio.to_thread(
                             _check_fresh_mca_timestamps,
                             settings.mc_world_root,
-                            dim.dimension_key,
+                            dim_key,
                             check_input,
                         )
                         if stale_mca:
@@ -449,155 +457,267 @@ async def run_render_cycle(
                                     if mca_ts > row.last_contributed_at:
                                         row.last_contributed_at = mca_ts
 
-                # 3. 按固定瓦片格 (tx, ty) 分组，确定本轮需要重绘的 z0 瓦片
-                chunks_by_tile: dict[tuple[int, int], list[LitChunk]] = {}
+                # 3. 按固定瓦片格 (tx, ty) 分组并按「未渲染优先 → 最久未渲染优先」公平排队，防热点饥饿
+                chunks_by_tile: dict[tuple[int, int], list[dict[str, object]]] = {}
                 dirty_tiles: set[tuple[int, int]] = set()
                 for c in all_lit:
                     key = (c.tx, c.ty)
-                    chunks_by_tile.setdefault(key, []).append(c)
+                    chunks_by_tile.setdefault(key, []).append(
+                        {
+                            "id": c.id,
+                            "cx": c.cx,
+                            "cz": c.cz,
+                            "revision": c.revision,
+                            "first_lit_at": c.first_lit_at,
+                            "last_contributed_at": c.last_contributed_at,
+                            "last_rendered_at": c.last_rendered_at,
+                            "first_contributor_account_id": c.first_contributor_account_id,
+                            "last_contributor_account_id": c.last_contributor_account_id,
+                        }
+                    )
                     if force or c.dirty or c.last_rendered_at is None:
                         dirty_tiles.add(key)
 
                 if not dirty_tiles:
                     continue
 
-                rev = await worldmap_repo.bump_dimension_revision(session, dim.id)
-                updated_z0: set[tuple[int, int]] = set()
-                latest_dim_contributor: Optional[int] = triggered_by_account_id
-                latest_dim_ts = run_started
-
-                for tx, ty in sorted(dirty_tiles):
-                    tile_chunks = chunks_by_tile[(tx, ty)]
-                    coords = [(c.cx, c.cz) for c in tile_chunks]
-                    rendered_chunk_ids = [c.id for c in tile_chunks]
-                    max_rendered_rev = max(c.revision for c in tile_chunks)
-                    # 找出该瓦片内最新贡献者与最新时间（按最新时间覆盖原则）
-                    latest_chunk = max(tile_chunks, key=lambda c: c.last_contributed_at)
-                    tile_contributor = (
-                        latest_chunk.last_contributor_account_id
-                        or latest_chunk.first_contributor_account_id
-                        or triggered_by_account_id
+                def _tile_fair_sort_key(
+                    tile_key: tuple[int, int],
+                ) -> tuple[int, datetime, int, int]:
+                    items = chunks_by_tile[tile_key]
+                    unrendered = [x for x in items if x["last_rendered_at"] is None]
+                    if unrendered:
+                        oldest_lit = min(
+                            x["first_lit_at"] for x in unrendered  # type: ignore[misc]
+                        )
+                        return (0, oldest_lit, tile_key[0], tile_key[1])
+                    oldest_rendered = min(
+                        x["last_rendered_at"]
+                        for x in items
+                        if x["last_rendered_at"] is not None  # type: ignore[misc]
                     )
-                    tile_source_ts = latest_chunk.last_contributed_at
+                    return (1, oldest_rendered, tile_key[0], tile_key[1])
 
-                    async with _RENDER_SEMAPHORE:
-                        png_bytes, mca_cnt, mca_ts = await asyncio.to_thread(
-                            render_z0_tile_png,
-                            settings.mc_world_root,
-                            dim.dimension_key,
+                ordered_dirty_tiles = sorted(dirty_tiles, key=_tile_fair_sort_key)
+                dim_updated_z1: set[tuple[int, int]] = set()
+                dim_latest_contributor: Optional[int] = triggered_by_account_id
+                dim_latest_ts = run_started
+
+                # 4. 每批渲染最多 effective_batch_size 张 z0 瓦片，仅即时刷新 z-1 后独立提交事务
+                for batch_start in range(0, len(ordered_dirty_tiles), effective_batch_size):
+                    batch_tiles = ordered_dirty_tiles[
+                        batch_start : batch_start + effective_batch_size
+                    ]
+                    batch_created_files = []
+                    batch_obsolete: set[str] = set()
+                    dim_obj = await worldmap_repo.get_dimension_by_key(session, dim_key)
+                    if dim_obj is None:
+                        break
+                    rev = await worldmap_repo.bump_dimension_revision(session, dim_id)
+                    updated_z0: set[tuple[int, int]] = set()
+                    latest_dim_contributor: Optional[int] = triggered_by_account_id
+                    latest_dim_ts = run_started
+
+                    for tx, ty in batch_tiles:
+                        tile_chunks = chunks_by_tile[(tx, ty)]
+                        coords = [
+                            (int(c["cx"]), int(c["cz"])) for c in tile_chunks  # type: ignore[arg-type]
+                        ]
+                        rendered_chunk_ids = [
+                            int(c["id"]) for c in tile_chunks  # type: ignore[arg-type]
+                        ]
+                        max_rendered_rev = max(
+                            int(c["revision"]) for c in tile_chunks  # type: ignore[arg-type]
+                        )
+                        latest_chunk = max(
+                            tile_chunks,
+                            key=lambda c: c["last_contributed_at"],  # type: ignore[arg-type,return-value]
+                        )
+                        tile_contributor = (
+                            latest_chunk["last_contributor_account_id"]
+                            or latest_chunk["first_contributor_account_id"]
+                            or triggered_by_account_id
+                        )
+                        tile_source_ts: datetime = latest_chunk["last_contributed_at"]  # type: ignore[assignment]
+
+                        async with _RENDER_SEMAPHORE:
+                            png_bytes, mca_cnt, mca_ts = await asyncio.to_thread(
+                                render_z0_tile_png,
+                                settings.mc_world_root,
+                                dim_key,
+                                tx,
+                                ty,
+                                coords,
+                                map_data_root=settings.map_data_root,
+                                mc_mods_root=settings.mc_mods_root,
+                            )
+                        if mca_ts is not None and mca_ts > tile_source_ts:
+                            tile_source_ts = mca_ts
+
+                        rel_path, content_hash, created_new = await asyncio.to_thread(
+                            write_tile_cas,
+                            settings.map_data_root,
+                            dim_key,
+                            0,
                             tx,
                             ty,
-                            coords,
+                            png_bytes,
                         )
-                    if mca_ts is not None and mca_ts > tile_source_ts:
-                        tile_source_ts = mca_ts
+                        if created_new:
+                            batch_created_files.append(rel_path)
 
-                    rel_path, content_hash, created_new = await asyncio.to_thread(
-                        write_tile_cas,
-                        settings.map_data_root,
-                        dim.dimension_key,
-                        0,
-                        tx,
-                        ty,
-                        png_bytes,
-                    )
-                    if created_new:
-                        created_files.append(rel_path)
+                        note = (
+                            f"服务器 .mca 渲染 {mca_cnt}/{len(tile_chunks)} 区块"
+                            if mca_cnt > 0
+                            else f"点亮区块占位渲染 {len(tile_chunks)} 区块"
+                        )
+                        z0_tile, ver_created = await worldmap_repo.upsert_tile_and_version(
+                            session,
+                            dimension_id=dim_id,
+                            z=0,
+                            tx=tx,
+                            ty=ty,
+                            file_path=rel_path,
+                            content_hash=content_hash,
+                            lit_chunk_count=len(tile_chunks),
+                            contributor_account_id=tile_contributor,  # type: ignore[arg-type]
+                            trigger_reason=trigger_reason,
+                            source_timestamp=tile_source_ts,
+                            revision=rev,
+                            note=note,
+                            file_size_bytes=len(png_bytes),
+                        )
+                        if ver_created:
+                            await _maybe_compact_previous_version(
+                                session,
+                                settings.map_data_root,
+                                dim_key,
+                                z0_tile,
+                                png_bytes,
+                                enable_pixel_delta=map_settings.enable_pixel_delta,
+                                created_files=batch_created_files,
+                                obsolete_candidates=batch_obsolete,
+                            )
+                        await worldmap_repo.mark_tile_chunks_rendered(
+                            session, rendered_chunk_ids, max_rendered_rev, _now_utc()
+                        )
 
-                    note = (
-                        f"服务器 .mca 渲染 {mca_cnt}/{len(tile_chunks)} 区块"
-                        if mca_cnt > 0
-                        else f"点亮区块占位渲染 {len(tile_chunks)} 区块"
-                    )
-                    z0_tile, ver_created = await worldmap_repo.upsert_tile_and_version(
-                        session,
-                        dimension_id=dim.id,
-                        z=0,
-                        tx=tx,
-                        ty=ty,
-                        file_path=rel_path,
-                        content_hash=content_hash,
-                        lit_chunk_count=len(tile_chunks),
-                        contributor_account_id=tile_contributor,
-                        trigger_reason=trigger_reason,
-                        source_timestamp=tile_source_ts,
-                        revision=rev,
-                        note=note,
-                        file_size_bytes=len(png_bytes),
-                    )
-                    if ver_created:
-                        await _maybe_compact_previous_version(
+                        total_chunks_processed += len(tile_chunks)
+                        total_tiles_updated += 1
+                        if ver_created:
+                            total_versions_created += 1
+                        updated_z0.add((tx, ty))
+                        if tile_contributor is not None:
+                            latest_dim_contributor = tile_contributor  # type: ignore[assignment]
+                        if tile_source_ts > latest_dim_ts:
+                            latest_dim_ts = tile_source_ts
+
+                    if updated_z0:
+                        p_tiles, p_vers = await _rebuild_pyramid_ancestors(
                             session,
                             settings.map_data_root,
-                            dim.dimension_key,
-                            z0_tile,
-                            png_bytes,
+                            dim_obj,
+                            updated_z0,
+                            contributor_account_id=latest_dim_contributor,
+                            trigger_reason=trigger_reason,
+                            source_timestamp=latest_dim_ts,
+                            revision=rev,
+                            created_files=batch_created_files,
+                            obsolete_candidates=batch_obsolete,
                             enable_pixel_delta=map_settings.enable_pixel_delta,
-                            created_files=created_files,
-                            obsolete_candidates=obsolete_candidates,
+                            note="父级金字塔自动更新",
+                            start_child_z=0,
+                            stop_parent_z=-1,
                         )
-                    await worldmap_repo.mark_tile_chunks_rendered(
-                        session, rendered_chunk_ids, max_rendered_rev, _now_utc()
-                    )
+                        total_tiles_updated += p_tiles
+                        total_versions_created += p_vers
+                        dim_updated_z1.update((tx >> 1, ty >> 1) for tx, ty in updated_z0)
+                        if latest_dim_contributor is not None:
+                            dim_latest_contributor = latest_dim_contributor
+                        if latest_dim_ts > dim_latest_ts:
+                            dim_latest_ts = latest_dim_ts
 
-                    total_chunks_processed += len(tile_chunks)
-                    total_tiles_updated += 1
-                    if ver_created:
-                        total_versions_created += 1
-                    updated_z0.add((tx, ty))
-                    if tile_contributor is not None:
-                        latest_dim_contributor = tile_contributor
-                    if tile_source_ts > latest_dim_ts:
-                        latest_dim_ts = tile_source_ts
+                    current_run = await session.get(MapRenderRun, run_row_id)
+                    if current_run is not None:
+                        current_run.chunks_processed = total_chunks_processed
+                        current_run.tiles_updated = total_tiles_updated
+                        current_run.new_versions_created = total_versions_created
 
-                # 4. 级联更新 z-1 .. z-4 缩略金字塔
-                if updated_z0:
-                    p_tiles, p_vers = await _rebuild_pyramid_ancestors(
-                        session,
-                        settings.map_data_root,
-                        dim,
-                        updated_z0,
-                        contributor_account_id=latest_dim_contributor,
-                        trigger_reason=trigger_reason,
-                        source_timestamp=latest_dim_ts,
-                        revision=rev,
-                        created_files=created_files,
-                        obsolete_candidates=obsolete_candidates,
-                        enable_pixel_delta=map_settings.enable_pixel_delta,
-                        note="父级金字塔自动更新",
-                    )
-                    total_tiles_updated += p_tiles
-                    total_versions_created += p_vers
+                    await session.commit()
+                    batch_created_files = []
+                    if batch_obsolete:
+                        await _cleanup_unreferenced_candidates(
+                            session, settings.map_data_root, batch_obsolete, grace_seconds=0
+                        )
 
-            run_row.status = "completed"
-            run_row.chunks_processed = total_chunks_processed
-            run_row.tiles_updated = total_tiles_updated
-            run_row.new_versions_created = total_versions_created
-            run_row.finished_at = _now_utc()
+                # 5. 整维度全部批次落盘后，统一重建一次高层金字塔 z-2 .. z-4，避免反复重写顶层版本
+                if dim_updated_z1:
+                    batch_created_files = []
+                    batch_obsolete = set()
+                    dim_obj = await worldmap_repo.get_dimension_by_key(session, dim_key)
+                    if dim_obj is not None:
+                        top_rev = await worldmap_repo.bump_dimension_revision(session, dim_id)
+                        p_tiles, p_vers = await _rebuild_pyramid_ancestors(
+                            session,
+                            settings.map_data_root,
+                            dim_obj,
+                            dim_updated_z1,
+                            contributor_account_id=dim_latest_contributor,
+                            trigger_reason=trigger_reason,
+                            source_timestamp=dim_latest_ts,
+                            revision=top_rev,
+                            created_files=batch_created_files,
+                            obsolete_candidates=batch_obsolete,
+                            enable_pixel_delta=map_settings.enable_pixel_delta,
+                            note="高层金字塔汇总更新",
+                            start_child_z=-1,
+                            stop_parent_z=PYRAMID_MIN_Z,
+                        )
+                        total_tiles_updated += p_tiles
+                        total_versions_created += p_vers
+                        await session.commit()
+                        batch_created_files = []
+                        if batch_obsolete:
+                            await _cleanup_unreferenced_candidates(
+                                session, settings.map_data_root, batch_obsolete, grace_seconds=0
+                            )
+
+            final_run = await session.get(MapRenderRun, run_row_id)
+            if final_run is not None:
+                final_run.status = "completed"
+                final_run.chunks_processed = total_chunks_processed
+                final_run.tiles_updated = total_tiles_updated
+                final_run.new_versions_created = total_versions_created
+                final_run.finished_at = _now_utc()
             await session.commit()
-            if obsolete_candidates:
-                await _cleanup_unreferenced_candidates(
-                    session, settings.map_data_root, obsolete_candidates, grace_seconds=0
-                )
 
         except Exception as exc:
             await session.rollback()
-            for rel_path in created_files:
+            for rel_path in batch_created_files:
                 try:
                     cleanup_tile_file(settings.map_data_root, rel_path)
                 except Exception:
                     logger.warning("cleanup orphan tile failed: %s", rel_path)
             logger.exception("worldmap render cycle failed: %s", exc)
-            # 独立记录失败批次
-            fail_row = MapRenderRun(
-                trigger_reason=trigger_reason,
-                status="failed",
-                triggered_by_account_id=triggered_by_account_id,
-                error_message=str(exc)[:500],
-                started_at=run_started,
-                finished_at=_now_utc(),
-            )
-            session.add(fail_row)
+            # 若前序批次已提交过 run_row，原地更新为 failed 并保留累计进度，避免残留僵尸 running 行
+            existing_run = await session.get(MapRenderRun, run_row_id)
+            if existing_run is not None:
+                existing_run.status = "failed"
+                existing_run.error_message = str(exc)[:500]
+                existing_run.chunks_processed = total_chunks_processed
+                existing_run.tiles_updated = total_tiles_updated
+                existing_run.new_versions_created = total_versions_created
+                existing_run.finished_at = _now_utc()
+            else:
+                fail_row = MapRenderRun(
+                    trigger_reason=trigger_reason,
+                    status="failed",
+                    triggered_by_account_id=triggered_by_account_id,
+                    error_message=str(exc)[:500],
+                    started_at=run_started,
+                    finished_at=_now_utc(),
+                )
+                session.add(fail_row)
             await session.commit()
             raise
 

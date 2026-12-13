@@ -685,6 +685,35 @@ async def get_tile_file_record(
     return tile.file_path, tile.content_hash, tile.version_no
 
 
+async def get_tile_file_records_batch(
+    session: AsyncSession,
+    dimension_key: str,
+    z: int,
+    coords: list[tuple[int, int]],
+) -> dict[tuple[int, int], tuple[str, str, int]]:
+    """批量查询指定缩放层瓦片的磁盘路径索引（1 次查维度 + 1 次 IN 查瓦片，避免 N+1）。"""
+    if not coords:
+        return {}
+    dim = await get_dimension_by_key(session, dimension_key)
+    if dim is None:
+        return {}
+    from sqlalchemy import tuple_
+
+    rows = (
+        await session.execute(
+            select(MapTile).where(
+                MapTile.dimension_id == dim.id,
+                MapTile.z == z,
+                tuple_(MapTile.tx, MapTile.ty).in_(coords),
+            )
+        )
+    ).scalars().all()
+    return {
+        (row.tx, row.ty): (row.file_path, row.content_hash, row.version_no)
+        for row in rows
+    }
+
+
 async def list_tile_versions(
     session: AsyncSession,
     dimension_key: str,

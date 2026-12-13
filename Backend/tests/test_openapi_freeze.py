@@ -106,6 +106,7 @@ def test_paths_present():
         "/v1/map/worlds",
         "/v1/map/worlds/{dim_key}/tiles",
         "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}.png",
+        "/v1/map/worlds/{dim_key}/tiles/batch",
         "/v1/map/worlds/{dim_key}/chunks/meta",
         "/v1/map/worlds/{dim_key}/versions",
         "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}/rollback",

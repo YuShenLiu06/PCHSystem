@@ -118,6 +118,16 @@ class TileListResponse(BaseModel):
     tiles: list[TileEntry]
 
 
+class TileBatchCoord(BaseModel):
+    tx: int
+    ty: int
+
+
+class TileBatchRequest(BaseModel):
+    z: int = Field(default=0, ge=-4, le=0)
+    tiles: list[TileBatchCoord] = Field(..., min_length=1, max_length=64)
+
+
 class ChunkAttribution(BaseModel):
     cx: int
     cz: int

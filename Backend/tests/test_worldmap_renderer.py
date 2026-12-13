@@ -245,3 +245,70 @@ def test_reverse_xor_pixel_delta_lossless_across_all_alpha_and_chain():
     assert np.array_equal(
         np.asarray(Image.open(io.BytesIO(webp_bytes)).convert("RGBA")), a1
     )
+
+
+def test_mod_block_color_resolver_on_demand_and_negative_cache(tmp_path: Path):
+    """验证按需扫 mods/*.jar 提取模组方块顶面色、负缓存防重复开包、以及中性灰兜底。"""
+    import json
+    import zipfile
+    import numpy as np
+    from app.services.worldmap.block_colors import get_block_color
+    from app.services.worldmap.mod_colors import CACHE_FILENAME, ModBlockColorResolver
+
+    map_data = tmp_path / "mapdata"
+    mods_dir = tmp_path / "mods"
+    mods_dir.mkdir()
+
+    # 构造带 blockstate -> model -> 动画长条 PNG (16x32，首帧红、次帧蓝，含透明像素) 的模组 JAR
+    tex_arr = np.zeros((32, 16, 4), dtype=np.uint8)
+    tex_arr[0:8, :, :] = [200, 60, 40, 255]     # 第一帧上半：不透明红
+    tex_arr[8:16, :, :] = [0, 0, 0, 0]          # 第一帧下半：透明（应被忽略）
+    tex_arr[16:32, :, :] = [20, 40, 220, 255]   # 第二帧：蓝（动画只取第一帧，不应混入）
+    buf = io.BytesIO()
+    Image.fromarray(tex_arr, mode="RGBA").save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    jar_path = mods_dir / "railways-test.jar"
+    with zipfile.ZipFile(jar_path, "w") as zf:
+        zf.writestr(
+            "assets/railways/blockstates/fancy_track.json",
+            json.dumps({"variants": {"": {"model": "railways:block/fancy_track"}}}),
+        )
+        zf.writestr(
+            "assets/railways/models/block/fancy_track.json",
+            json.dumps({"textures": {"up": "railways:block/fancy_track_top"}}),
+        )
+        zf.writestr("assets/railways/textures/block/fancy_track_top.png", png_bytes)
+
+    resolver = ModBlockColorResolver()
+    colors = resolver.resolve_missing(
+        ["railways:fancy_track", "railways:invisible_gadget"],
+        map_data_root=str(map_data),
+        mc_mods_root=str(mods_dir),
+    )
+    assert colors["railways:fancy_track"] == (200, 60, 40)
+    assert "railways:invisible_gadget" not in colors
+    assert get_block_color("railways:fancy_track", extra_colors=colors) == (200, 60, 40)
+
+    # 持久化文件含已解析色与负缓存
+    saved = json.loads((map_data / CACHE_FILENAME).read_text(encoding="utf-8"))
+    assert saved["colors"]["railways:fancy_track"] == [200, 60, 40]
+    assert "railways:invisible_gadget" in saved["unresolved"]
+
+    # 未命中方块退回低饱和中性灰（RGB 通道差 <= 6，无粉紫杂色）
+    fallback_rgb = get_block_color("railways:invisible_gadget", extra_colors=colors)
+    assert max(fallback_rgb) - min(fallback_rgb) <= 6
+
+    # 新增 JAR 后指纹变化，自动清空负缓存并解析出原先缺失的方块
+    jar2_path = mods_dir / "railways-addon.jar"
+    green_buf = io.BytesIO()
+    Image.new("RGBA", (16, 16), (30, 180, 90, 255)).save(green_buf, format="PNG")
+    with zipfile.ZipFile(jar2_path, "w") as zf:
+        zf.writestr("assets/railways/textures/block/invisible_gadget.png", green_buf.getvalue())
+
+    colors2 = resolver.resolve_missing(
+        ["railways:invisible_gadget"],
+        map_data_root=str(map_data),
+        mc_mods_root=str(mods_dir),
+    )
+    assert colors2["railways:invisible_gadget"] == (30, 180, 90)

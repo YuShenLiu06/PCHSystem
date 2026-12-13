@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+from typing import Mapping
 
 RGB = tuple[int, int, int]
 
@@ -191,11 +192,19 @@ BLOCK_COLORS: dict[str, RGB] = {
 }
 
 
-def get_block_color(block_id: str) -> RGB:
-    """按 registry id 查 2D 地表颜色；未知模组方块返回稳定的低饱和度配色。"""
+def get_block_color(
+    block_id: str,
+    *,
+    extra_colors: Mapping[str, RGB] | None = None,
+) -> RGB:
+    """按 registry id 查 2D 地表颜色；优先外置模组色表，未命中退回中性微调灰。"""
     key = block_id.strip().lower()
     if "[" in key:
         key = key.split("[", 1)[0]
+    if extra_colors is not None:
+        ext = extra_colors.get(key)
+        if ext is not None:
+            return ext
     color = BLOCK_COLORS.get(key)
     if color is not None:
         return color
@@ -228,12 +237,13 @@ def get_block_color(block_id: str) -> RGB:
     if "glass" in key:
         return (182, 206, 214)
 
-    # 确定性柔和哈希色（绝不出现刺眼纯色或黑洞）
+    # 中性微调灰兜底：避免未收录模组方块出现刺眼粉紫/杂色条纹，同时保留轻微明暗区分
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=3).digest()
+    base = 122 + (digest[0] % 24)
     return (
-        80 + (digest[0] % 110),
-        80 + (digest[1] % 110),
-        80 + (digest[2] % 110),
+        base + (digest[1] % 7) - 3,
+        base + (digest[2] % 7) - 3,
+        base,
     )
 
 

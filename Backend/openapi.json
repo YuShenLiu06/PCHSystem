@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HTCMC PCHSystem",
-    "version": "0.11.0"
+    "version": "0.10.2"
   },
   "paths": {
     "/healthz": {
@@ -3772,8 +3772,86 @@
               ],
               "title": "Format"
             }
+          },
+          {
+            "name": "h",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "H"
+            }
           }
         ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/map/worlds/{dim_key}/tiles/batch": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "批量打包下载多张瓦片 PNG（无压缩 ZIP，单次最多 64 张）",
+        "operationId": "post_tiles_batch_v1_map_worlds__dim_key__tiles_batch_post",
+        "security": [
+          {
+            "Authorization": []
+          },
+          {
+            "X-Service-Token": []
+          },
+          {
+            "X-Player-UUID": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "dim_key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Dim Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TileBatchRequest"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -8569,6 +8647,49 @@
           "waypoint_writes_enabled"
         ],
         "title": "SyncManifestResponse"
+      },
+      "TileBatchCoord": {
+        "properties": {
+          "tx": {
+            "type": "integer",
+            "title": "Tx"
+          },
+          "ty": {
+            "type": "integer",
+            "title": "Ty"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tx",
+          "ty"
+        ],
+        "title": "TileBatchCoord"
+      },
+      "TileBatchRequest": {
+        "properties": {
+          "z": {
+            "type": "integer",
+            "maximum": 0.0,
+            "minimum": -4.0,
+            "title": "Z",
+            "default": 0
+          },
+          "tiles": {
+            "items": {
+              "$ref": "#/components/schemas/TileBatchCoord"
+            },
+            "type": "array",
+            "maxItems": 64,
+            "minItems": 1,
+            "title": "Tiles"
+          }
+        },
+        "type": "object",
+        "required": [
+          "tiles"
+        ],
+        "title": "TileBatchRequest"
       },
       "TileEntry": {
         "properties": {

@@ -1009,3 +1009,201 @@ async def test_worldmap_delta_compaction_auto_gc_and_http_compression(
         np.asarray(Image.open(io.BytesIO(r_v4_after.content)).convert("RGBA")),
         np.asarray(Image.open(io.BytesIO(png_by_ver[4])).convert("RGBA")),
     )
+
+
+@pytest.mark.asyncio
+async def test_worldmap_immutable_cache_batch_zip_and_fair_batched_render(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证 ?h= immutable 缓存头、/tiles/batch 无压缩 ZIP 打包与分批公平排队渲染提交。"""
+    import zipfile
+    from app.core.db import async_session_factory
+    from app.services.worldmap.service import run_render_cycle
+
+    map_root = tmp_path / "mapdata"
+    monkeypatch.setenv("MAP_DATA_ROOT", str(map_root))
+    monkeypatch.setenv("MC_WORLD_ROOT", "")
+
+    _, alice_auth = await seed_player_with_account("Alice", role="user")
+
+    # 点亮分布在 3 张不同 z0 瓦片上的区块：(0,0) -> (0,0), (16,0) -> (1,0), (32,0) -> (2,0)
+    r_sync = await client.post(
+        "/v1/map/sync/chunks",
+        headers={"Authorization": alice_auth},
+        json={
+            "dimension_key": "minecraft:overworld",
+            "chunks": [{"cx": 0, "cz": 0}, {"cx": 16, "cz": 0}, {"cx": 32, "cz": 0}],
+        },
+    )
+    assert r_sync.status_code == 200
+
+    # batch_size=2：3 张脏瓦片分 2 批独立提交，分别推进 revision
+    async with async_session_factory() as session:
+        run_res = await run_render_cycle(
+            session,
+            trigger_reason="manual",
+            dimension_key="minecraft:overworld",
+            batch_size=2,
+        )
+    assert run_res.status == "completed"
+    assert run_res.chunks_processed == 3
+
+    tiles_resp = await client.get(
+        "/v1/map/worlds/minecraft:overworld/tiles?z=0",
+        headers={"Authorization": alice_auth},
+    )
+    assert tiles_resp.status_code == 200
+    tiles = tiles_resp.json()["tiles"]
+    assert len(tiles) == 3
+    # 3 张瓦片分 2 批提交，因此应有 2 个不同的 revision
+    revs = {t["revision"] for t in tiles}
+    assert len(revs) == 2
+
+    t0 = tiles[0]
+    # 带匹配 ?h= -> immutable 强缓存
+    r_imm = await client.get(
+        f"/v1/map/worlds/minecraft:overworld/tiles/0/{t0['tx']}/{t0['ty']}.png?h={t0['content_hash']}",
+        headers={"Authorization": alice_auth, "Accept": "image/png"},
+    )
+    assert r_imm.status_code == 200
+    assert "immutable" in r_imm.headers["cache-control"]
+
+    # 带不匹配 ?h= -> 回退短缓存
+    r_miss = await client.get(
+        f"/v1/map/worlds/minecraft:overworld/tiles/0/{t0['tx']}/{t0['ty']}.png?h=wronghash",
+        headers={"Authorization": alice_auth, "Accept": "image/png"},
+    )
+    assert r_miss.status_code == 200
+    assert "max-age=60" in r_miss.headers["cache-control"]
+
+    # /tiles/batch 打包下载：去重 + 跳过不存在瓦片 + 无压缩 ZIP
+    r_batch = await client.post(
+        "/v1/map/worlds/minecraft:overworld/tiles/batch",
+        headers={"Authorization": alice_auth},
+        json={
+            "z": 0,
+            "tiles": [
+                {"tx": 0, "ty": 0},
+                {"tx": 1, "ty": 0},
+                {"tx": 0, "ty": 0},     # 重复
+                {"tx": 99, "ty": 99},   # 不存在
+            ],
+        },
+    )
+    assert r_batch.status_code == 200
+    assert r_batch.headers["x-tile-count"] == "2"
+    with zipfile.ZipFile(io.BytesIO(r_batch.content), "r") as zf:
+        names = sorted(zf.namelist())
+        assert len(names) == 2
+        for name in names:
+            assert name.endswith(".png")
+            data = zf.read(name)
+            assert data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+@pytest.mark.asyncio
+async def test_worldmap_fair_queue_order_and_mid_batch_failure_cleanup(
+    client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """验证公平排队（未渲染 > 旧脏 > 热点脏）以及第 2 批抛异常时不残留 running 僵尸记录。"""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from app.core.db import async_session_factory
+    from app.models.worldmap import LitChunk, MapRenderRun
+    from app.services.worldmap import service as wm_service
+
+    map_root = tmp_path / "mapdata"
+    monkeypatch.setenv("MAP_DATA_ROOT", str(map_root))
+    monkeypatch.setenv("MC_WORLD_ROOT", "")
+
+    _, alice_auth = await seed_player_with_account("Alice", role="user")
+
+    # 1. 先点亮 (0,0) [tx=0] 与 (16,0) [tx=1] 并渲染，随后人为把 tx=0 设为更早渲染的旧脏片、
+    #    tx=1 设为刚渲染的热点脏片，再新增未渲染新瓦片 (32,0) [tx=2]。
+    await client.post(
+        "/v1/map/sync/chunks",
+        headers={"Authorization": alice_auth},
+        json={
+            "dimension_key": "minecraft:overworld",
+            "chunks": [{"cx": 0, "cz": 0}, {"cx": 16, "cz": 0}],
+        },
+    )
+    async with async_session_factory() as session:
+        await wm_service.run_render_cycle(
+            session, trigger_reason="manual", dimension_key="minecraft:overworld"
+        )
+
+    await client.post(
+        "/v1/map/sync/chunks",
+        headers={"Authorization": alice_auth},
+        json={
+            "dimension_key": "minecraft:overworld",
+            "chunks": [{"cx": 32, "cz": 0}],
+        },
+    )
+    now = datetime.now(timezone.utc)
+    async with async_session_factory() as session:
+        rows = (await session.execute(select(LitChunk))).scalars().all()
+        for row in rows:
+            if row.tx == 0:
+                row.dirty = True
+                row.last_rendered_at = now - timedelta(hours=2)  # 旧脏片
+            elif row.tx == 1:
+                row.dirty = True
+                row.last_rendered_at = now - timedelta(seconds=5)  # 刚渲完的热点脏片
+        await session.commit()
+
+    render_order: list[int] = []
+    orig_render = wm_service.render_z0_tile_png
+
+    def _recording_render(*args, **kwargs):
+        tx_arg = args[2]
+        render_order.append(tx_arg)
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(wm_service, "render_z0_tile_png", _recording_render)
+    async with async_session_factory() as session:
+        await wm_service.run_render_cycle(
+            session,
+            trigger_reason="manual",
+            dimension_key="minecraft:overworld",
+            batch_size=1,
+        )
+    # 公平顺序：未渲染(tx=2) -> 旧脏(tx=0) -> 热点脏(tx=1)
+    assert render_order == [2, 0, 1]
+
+    # 2. 第 2 批抛异常：第 1 批保留，不残留 status="running" 僵尸记录，仅原地标记为 failed
+    async with async_session_factory() as session:
+        rows = (await session.execute(select(LitChunk))).scalars().all()
+        for row in rows:
+            row.dirty = True
+        await session.commit()
+
+    call_cnt = 0
+
+    def _fail_on_second(*args, **kwargs):
+        nonlocal call_cnt
+        call_cnt += 1
+        if call_cnt == 2:
+            raise RuntimeError("simulated batch-2 boom")
+        return orig_render(*args, **kwargs)
+
+    monkeypatch.setattr(wm_service, "render_z0_tile_png", _fail_on_second)
+    with pytest.raises(RuntimeError, match="simulated batch-2 boom"):
+        async with async_session_factory() as session:
+            await wm_service.run_render_cycle(
+                session,
+                trigger_reason="manual",
+                dimension_key="minecraft:overworld",
+                batch_size=1,
+            )
+
+    async with async_session_factory() as session:
+        runs = (
+            await session.execute(select(MapRenderRun).order_by(MapRenderRun.id.desc()))
+        ).scalars().all()
+        assert all(r.status != "running" for r in runs)
+        latest = runs[0]
+        assert latest.status == "failed"
+        assert "simulated batch-2 boom" in (latest.error_message or "")
+        assert latest.chunks_processed == 1

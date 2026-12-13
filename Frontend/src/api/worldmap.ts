@@ -211,11 +211,15 @@ export async function fetchTileBlob(
   tx: number,
   ty: number,
   versionNo?: number,
+  contentHash?: string,
 ): Promise<Blob> {
+  const params: Record<string, string | number> = {}
+  if (versionNo !== undefined) params.version = versionNo
+  if (contentHash) params.h = contentHash
   const { data } = await http.get<Blob>(
     `/v1/map/worlds/${encodeURIComponent(dimKey)}/tiles/${z}/${tx}/${ty}.png`,
     {
-      params: versionNo !== undefined ? { version: versionNo } : undefined,
+      params: Object.keys(params).length > 0 ? params : undefined,
       headers: { Accept: 'image/webp,image/png,*/*' },
       responseType: 'blob',
     },

@@ -38,6 +38,7 @@ services:
       ARCHIVE_ROOT: /app/archive
       MAP_DATA_ROOT: /app/mapdata
       MC_WORLD_ROOT: ${MC_WORLD_ROOT:-}
+      MC_MODS_ROOT: ${MC_MODS_ROOT:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:

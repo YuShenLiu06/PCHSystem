@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -14,6 +16,7 @@ from app.models.user import WebAccount
 from app.repositories import worldmap_repo
 from app.schemas.worldmap import (
     ChunkMetaResponse,
+    TileBatchRequest,
     TileListResponse,
     TileRollbackRequest,
     TileRollbackResponse,
@@ -26,7 +29,7 @@ from app.services.worldmap.anvil_renderer import (
     convert_png_to_lossless_webp,
 )
 from app.services.worldmap.service import load_tile_png, rollback_tile, scheduler
-from app.services.worldmap.storage import MapDataNotConfigured
+from app.services.worldmap.storage import MapDataNotConfigured, read_tile_bytes
 
 router = APIRouter()
 
@@ -89,6 +92,7 @@ async def get_tile_png(
     request: Request,
     version: Optional[int] = Query(default=None, ge=1),
     format: Optional[Literal["png", "webp"]] = Query(default=None),
+    h: Optional[str] = Query(default=None, max_length=128),
     _viewer: ViewerIdentity = Depends(get_current_viewer),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
@@ -120,7 +124,13 @@ async def get_tile_png(
     png_bytes, content_hash, version_no, file_path, storage_kind = loaded
 
     etag = f'"{content_hash}-webp"' if want_webp else f'"{content_hash}"'
-    cache_control = "private, max-age=86400" if version is not None else "private, max-age=60"
+    hash_matched = bool(h and h.strip() == content_hash)
+    if hash_matched:
+        cache_control = "private, max-age=31536000, immutable"
+    elif version is not None:
+        cache_control = "private, max-age=86400"
+    else:
+        cache_control = "private, max-age=60"
     base_headers = {
         "ETag": etag,
         "Vary": "Accept, Accept-Encoding",
@@ -141,6 +151,65 @@ async def get_tile_png(
         return Response(content=payload, media_type="image/webp", headers=base_headers)
 
     return Response(content=png_bytes, media_type="image/png", headers=base_headers)
+
+
+@router.post(
+    "/worlds/{dim_key}/tiles/batch",
+    summary="批量打包下载多张瓦片 PNG（无压缩 ZIP，单次最多 64 张）",
+)
+async def post_tiles_batch(
+    dim_key: str,
+    body: TileBatchRequest,
+    _viewer: ViewerIdentity = Depends(get_current_viewer),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    norm_dim = _parse_dim_or_422(dim_key)
+    settings = get_settings()
+    if not settings.map_data_root or not settings.map_data_root.strip():
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "map_data_root is not configured"
+        )
+
+    unique_coords: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for coord in body.tiles:
+        key = (coord.tx, coord.ty)
+        if key not in seen:
+            seen.add(key)
+            unique_coords.append(key)
+
+    records = await worldmap_repo.get_tile_file_records_batch(
+        session, norm_dim, body.z, unique_coords
+    )
+
+    def _read_and_pack_zip() -> tuple[bytes, int]:
+        buf = io.BytesIO()
+        packed_count = 0
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_STORED) as zf:
+            for tx, ty in unique_coords:
+                rec = records.get((tx, ty))
+                if rec is None:
+                    continue
+                file_path, content_hash, _version_no = rec
+                try:
+                    png_bytes = read_tile_bytes(settings.map_data_root, file_path)
+                except ValueError:
+                    continue
+                if png_bytes is None:
+                    continue
+                zf.writestr(f"{tx}_{ty}_{content_hash}.png", png_bytes)
+                packed_count += 1
+        return buf.getvalue(), packed_count
+
+    zip_bytes, count = await asyncio.to_thread(_read_and_pack_zip)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Tile-Count": str(count),
+        },
+    )
 
 
 @router.get(

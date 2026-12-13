@@ -28,6 +28,7 @@ from app.services.worldmap.block_colors import (
     WATER_BLOCKS,
     get_block_color,
 )
+from app.services.worldmap.mod_colors import default_resolver
 
 TILE_PX = 256
 CHUNK_SIZE = 16
@@ -344,6 +345,8 @@ def _parse_surface_from_nbt(
     *,
     dimension_key: str,
     air_blocks: frozenset[str],
+    map_data_root: str = "",
+    mc_mods_root: str = "",
 ) -> ChunkSurface | None:
     try:
         nbt_file = nbtlib.File.parse(io.BytesIO(raw_nbt))
@@ -384,9 +387,21 @@ def _parse_surface_from_nbt(
         prev_sec_y = sec_y
 
         pal_len = len(palette_names)
+        extra_colors = (
+            default_resolver.resolve_missing(
+                palette_names,
+                map_data_root=map_data_root,
+                mc_mods_root=mc_mods_root,
+            )
+            if (map_data_root or mc_mods_root)
+            else None
+        )
         pal_air = np.array([name in air_blocks for name in palette_names], dtype=bool)
         pal_water = np.array([name in WATER_BLOCKS for name in palette_names], dtype=bool)
-        pal_rgb = np.array([get_block_color(name) for name in palette_names], dtype=np.uint8)
+        pal_rgb = np.array(
+            [get_block_color(name, extra_colors=extra_colors) for name in palette_names],
+            dtype=np.uint8,
+        )
 
         # 单一色板快捷路径（无需分配/解包 4096 索引）
         if pal_len == 1:
@@ -476,6 +491,8 @@ def _read_chunk_from_open_mca(
     *,
     dimension_key: str,
     air_blocks: frozenset[str],
+    map_data_root: str = "",
+    mc_mods_root: str = "",
 ) -> ChunkSurface | None:
     idx = (cx & 31) + ((cz & 31) << 5)
     loc_off = idx * 4
@@ -510,7 +527,14 @@ def _read_chunk_from_open_mca(
     if raw_nbt is None:
         return None
     return _parse_surface_from_nbt(
-        cx, cz, raw_nbt, chunk_ts, dimension_key=dimension_key, air_blocks=air_blocks
+        cx,
+        cz,
+        raw_nbt,
+        chunk_ts,
+        dimension_key=dimension_key,
+        air_blocks=air_blocks,
+        map_data_root=map_data_root,
+        mc_mods_root=mc_mods_root,
     )
 
 
@@ -520,6 +544,8 @@ def read_chunks_surface_batch(
     *,
     dimension_key: str = "minecraft:overworld",
     air_blocks: frozenset[str] = AIR_BLOCKS,
+    map_data_root: str = "",
+    mc_mods_root: str = "",
 ) -> dict[tuple[int, int], ChunkSurface]:
     """按 ``r.<rx>.<rz>.mca`` 分组批量解析 2D 地表层（每个 .mca 文件只打开一次）。"""
     grouped: dict[tuple[int, int], list[tuple[int, int]]] = {}
@@ -542,6 +568,8 @@ def read_chunks_surface_batch(
                         fh, header, file_mtime, cx, cz,
                         dimension_key=dimension_key,
                         air_blocks=air_blocks,
+                        map_data_root=map_data_root,
+                        mc_mods_root=mc_mods_root,
                     )
                     if surf is not None:
                         surfaces[(cx, cz)] = surf
@@ -607,13 +635,22 @@ def render_z0_tile_png(
     tx: int,
     ty: int,
     lit_chunks: Iterable[tuple[int, int]],
+    *,
+    map_data_root: str = "",
+    mc_mods_root: str = "",
 ) -> tuple[bytes, int, datetime | None]:
     """渲染单个 ``z0`` 256×256 RGBA PNG 瓦片（仅渲染已点亮区块，未点亮区全透明）。"""
     region_dir = resolve_region_dir(mc_world_root, dimension_key)
     in_tile = [(cx, cz) for cx, cz in lit_chunks if (cx >> 4) == tx and (cz >> 4) == ty]
 
     surfaces = (
-        read_chunks_surface_batch(region_dir, in_tile, dimension_key=dimension_key)
+        read_chunks_surface_batch(
+            region_dir,
+            in_tile,
+            dimension_key=dimension_key,
+            map_data_root=map_data_root,
+            mc_mods_root=mc_mods_root,
+        )
         if region_dir is not None and in_tile
         else {}
     )
