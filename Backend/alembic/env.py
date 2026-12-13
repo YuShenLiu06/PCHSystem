@@ -17,6 +17,7 @@ from app.models import user  # noqa: F401  注册 Player 模型
 from app.models import construction  # noqa: F401  注册施工上报层模型（迁移 0017）
 from app.models import system  # noqa: F401  注册 system.settings 模型（迁移 0017）
 from app.models import scoring  # noqa: F401  注册积分层模型（迁移 0024）
+from app.models import worldmap  # noqa: F401  注册全服地图模型（迁移 0025）
 
 config = context.config
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pchsystem-backend"
-version = "0.10.2"
+version = "0.11.0"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.110",
@@ -20,6 +20,8 @@ dependencies = [
   "nbtlib>=2.0.4",  # litemapy 已传递依赖；.nbt(structure) 解析直接使用（已实测解析 Create 蓝图）
   "python-multipart>=0.0.9",
   "matplotlib>=3.8",  # 归档贡献占比饼图（Agg 后端，免系统 GUI 包）
+  "pillow>=10.0",  # 全服地图 2D 瓦片与金字塔渲染
+  "numpy>=1.26",  # 2D 高度阴影与方块像素矩阵运算
   "bcrypt>=4.1",  # 密码哈希（Web 账号绑定功能）
 ]
 

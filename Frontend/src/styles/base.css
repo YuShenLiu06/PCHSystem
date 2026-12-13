@@ -144,6 +144,17 @@ kbd {
   padding-top: var(--pch-space-7);
 }
 
+/* 全幅画布页面（全服世界地图）：突破 1440px 居中容器限制 */
+.pch-main--fullbleed {
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  height: calc(100svh - var(--pch-header-h));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 /* ---------- 文本工具类（替代散落的硬编码 #999/#666/#ccc） ---------- */
 .pch-muted {
   color: var(--pch-text-muted);

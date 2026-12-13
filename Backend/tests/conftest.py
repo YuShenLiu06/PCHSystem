@@ -24,7 +24,7 @@ from app.models.user import Player, WebAccount
 _settings = get_settings()
 _TRUNCATE_SQL = text(
     "TRUNCATE users.auth_tokens, users.jwt_revocations, users.players, "
-    "users.web_accounts, users.bind_tokens, "
+    "users.web_accounts, users.bind_tokens, users.mod_auth_codes, "
     "sheets.sheet_managers, sheets.sheet_row_contributors, sheets.sheet_rows, "
     "sheets.sheets, notifications.notifications, "
     "construction.placement_records, construction.placement_snapshots, "
@@ -33,6 +33,8 @@ _TRUNCATE_SQL = text(
     "construction.player_source_history, construction.server_mod_sources, "
     "construction.participants, "
     "scoring.score_ledger, "
+    "worldmap.render_runs, worldmap.waypoints, worldmap.tile_versions, "
+    "worldmap.tiles, worldmap.lit_chunks, worldmap.dimensions, "
     "system.settings RESTART IDENTITY CASCADE"
 )
 

@@ -54,6 +54,8 @@ def test_paths_present():
     for p in [
         "/auth/token",
         "/auth/exchange",
+        "/auth/mod-code",
+        "/auth/mod-exchange",
         "/auth/refresh",
         "/me",
         "/me/last_sheet",
@@ -100,5 +102,20 @@ def test_paths_present():
         "/v1/scoring/admin/adjust",
         "/v1/scoring/admin/players",
         "/v1/scoring/admin/balances",
+        # 全服世界地图（迁移 0025）
+        "/v1/map/worlds",
+        "/v1/map/worlds/{dim_key}/tiles",
+        "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}.png",
+        "/v1/map/worlds/{dim_key}/chunks/meta",
+        "/v1/map/worlds/{dim_key}/versions",
+        "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}/rollback",
+        "/v1/map/sync/chunks",
+        "/v1/map/sync/manifest",
+        "/v1/map/waypoints",
+        "/v1/map/waypoints/{waypoint_id}",
+        "/v1/map/waypoints/sync",
+        "/v1/map/settings",
+        "/v1/map/admin/render-now",
+        "/v1/map/admin/gc-now",
     ]:
         assert p in paths, f"missing {p}"

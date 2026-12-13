@@ -76,6 +76,12 @@ login_by_credential = WindowRateLimiter(
     max_count=_settings.login_rate_limit_max_per_credential,
 )
 
+# 模组授权码兑换限频：按 IP 5 分钟最多 20 次尝试，成功后清零
+mod_exchange_by_ip = WindowRateLimiter(
+    window_seconds=300,
+    max_count=20,
+)
+
 
 async def check_whitelist(session: AsyncSession, player_uuid: uuid.UUID) -> bool:
     stmt = select(Player.whitelist_state).where(Player.uuid == player_uuid)

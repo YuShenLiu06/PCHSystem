@@ -36,6 +36,8 @@ services:
       WEB_BASE_URL: ${WEB_BASE_URL}
       WEB_PROBE_URL: ${WEB_PROBE_URL:-}
       ARCHIVE_ROOT: /app/archive
+      MAP_DATA_ROOT: /app/mapdata
+      MC_WORLD_ROOT: ${MC_WORLD_ROOT:-}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:
@@ -43,6 +45,7 @@ services:
       - ./Backend/app:/app/app
       - ./Backend/alembic:/app/alembic
       - ./Archive:/app/archive   # 归档 markdown 落盘（持久化 + 未来 wiki 同步入口）
+      - ./MapData:/app/mapdata   # 全服地图瓦片独立卷（绝不混入 Archive）
 
   # 前端 web 服务（nginx 托管 Frontend/dist + 反代 /api 到 backend）。
   # 默认启用：.env 的 COMPOSE_PROFILES=web；清空/删除该行即禁用（profile 不激活则本服务不启动）。

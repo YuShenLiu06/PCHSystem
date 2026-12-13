@@ -13,12 +13,15 @@ from app.api.deps import require_service_token
 from app.core.web_probe import probe_web
 from app.models.user import Player, WebAccount
 from app.repositories.auth_token_repo import exchange as exchange_token, issue
-from app.repositories import web_account_repo
+from app.repositories import mod_auth_code_repo, web_account_repo
 from app.repositories.player_repo import get_or_create, get_last_sheet
 from app.schemas.auth import (
     AccountBrief,
     LastSheetResponse,
     MeResponse,
+    ModAuthCodeExchangeRequest,
+    ModAuthCodeIssueRequest,
+    ModAuthCodeIssueResponse,
     PlayerBrief,
     RefreshRequest,
     TokenExchangeRequest,
@@ -26,7 +29,7 @@ from app.schemas.auth import (
     TokenIssueRequest,
     TokenIssueResponse,
 )
-from app.services.auth_service import check_whitelist, rate_limiter
+from app.services.auth_service import check_whitelist, mod_exchange_by_ip, rate_limiter
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 top_router = APIRouter(tags=["me"])
@@ -101,6 +104,110 @@ async def post_exchange(
     )
 
 
+@router.post(
+    "/mod-code",
+    response_model=ModAuthCodeIssueResponse,
+    summary="签发一次性客户端模组授权码（Web JWT）",
+)
+async def post_mod_code(
+    body: ModAuthCodeIssueRequest,
+    request: Request,
+    account: WebAccount = Depends(get_current_account),
+    active_uuid: uuid.UUID | None = Depends(get_active_uuid_optional),
+    session: AsyncSession = Depends(get_session),
+) -> ModAuthCodeIssueResponse:
+    """为已登录的 Web 会话签发短期一次性模组授权码（如 ``PCH-XXXX-XXXX``）。
+
+    用于两类场景：
+    1. ``!!PCH login`` 或 ``/mod-auth`` 浏览器自动回跳到本机 ``127.0.0.1``；
+    2. 跨设备/回环受限时在网页复制授权码，回到游戏模组粘贴授权。
+    临时账号（仅 ``!!PCH login``、未设密码）与永久账号均可签发。
+    """
+    resolved_uuid = active_uuid
+    if resolved_uuid is None:
+        players = await web_account_repo.list_players(session, account.id)
+        if players:
+            resolved_uuid = players[0].uuid
+
+    record = await mod_auth_code_repo.issue_mod_auth_code(
+        session,
+        account_id=account.id,
+        active_uuid=resolved_uuid,
+        mod_id=body.mod_id,
+        ttl_seconds=body.ttl_seconds,
+        issued_ip=request.client.host if request.client else None,
+    )
+    await session.commit()
+    return ModAuthCodeIssueResponse(
+        code=record.code,
+        mod_id=record.mod_id,
+        expires_in=body.ttl_seconds,
+        expires_at=record.expires_at,
+    )
+
+
+@router.post(
+    "/mod-exchange",
+    response_model=TokenExchangeResponse,
+    summary="一次性客户端模组授权码兑换 JWT 对",
+)
+async def post_mod_exchange(
+    body: ModAuthCodeExchangeRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> TokenExchangeResponse:
+    """消费 ``/auth/mod-code`` 签发的一次性授权码，签发带 ``mod_id`` 的独立 JWT 对。"""
+    ip = request.client.host if request.client else None
+    if not mod_exchange_by_ip.check_and_record(ip):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "too many mod auth code attempts from this IP",
+        )
+
+    record = await mod_auth_code_repo.exchange_mod_auth_code(
+        session, body.code, exchanged_ip=ip
+    )
+    if record is None:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "invalid, used, or expired mod auth code"
+        )
+    await session.commit()
+
+    account = await web_account_repo.get_by_id(session, record.account_id)
+    if account is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "account not found")
+
+    player: Player | None = None
+    if record.active_uuid is not None:
+        player_stmt = select(Player).where(
+            Player.uuid == record.active_uuid, Player.web_account_id == account.id
+        )
+        player = (await session.execute(player_stmt)).scalar_one_or_none()
+    if player is None:
+        players = await web_account_repo.list_players(session, account.id)
+        player = players[0] if players else None
+
+    active_uuid = player.uuid if player is not None else None
+    extra = {"mod_id": record.mod_id}
+    access = create_access_token(
+        account.id, account.role, active_uuid=active_uuid, extra_claims=extra
+    )
+    refresh, _ = create_refresh_token(
+        account.id, account.role, active_uuid=active_uuid, extra_claims=extra
+    )
+    mod_exchange_by_ip.reset(ip)
+    return TokenExchangeResponse(
+        access_token=access,
+        refresh_token=refresh,
+        player=(
+            PlayerBrief(uuid=player.uuid, name=player.current_name, role=account.role)
+            if player is not None
+            else None
+        ),
+        account=_account_brief(account),
+    )
+
+
 @router.post("/refresh", response_model=TokenExchangeResponse, summary="续签 access token")
 async def post_refresh(
     body: RefreshRequest,
@@ -123,6 +230,9 @@ async def post_refresh(
     if account is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "account not found")
 
+    mod_id = payload.get("mod_id")
+    extra_claims = {"mod_id": mod_id} if isinstance(mod_id, str) and mod_id else None
+
     # active_uuid 可能不存在：① 无绑定玩家的托管管理账号（ADMIN_* env）——
     # token 天然无 claim，允许续签（player=None，issue #74）；② 旧格式 token
     # （账号有绑定玩家却无 claim）——拒绝让其重登
@@ -133,8 +243,10 @@ async def post_refresh(
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED, "legacy token, please re-login"
             )
-        access = create_access_token(account.id, account.role)
-        refresh, _ = create_refresh_token(account.id, account.role)
+        access = create_access_token(account.id, account.role, extra_claims=extra_claims)
+        refresh, _ = create_refresh_token(
+            account.id, account.role, extra_claims=extra_claims
+        )
         return TokenExchangeResponse(
             access_token=access, refresh_token=refresh,
             player=None, account=_account_brief(account),
@@ -153,8 +265,12 @@ async def post_refresh(
     if player is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "player not bound to account")
 
-    access = create_access_token(account.id, account.role, active_uuid=active_uuid)
-    refresh, _ = create_refresh_token(account.id, account.role, active_uuid=active_uuid)
+    access = create_access_token(
+        account.id, account.role, active_uuid=active_uuid, extra_claims=extra_claims
+    )
+    refresh, _ = create_refresh_token(
+        account.id, account.role, active_uuid=active_uuid, extra_claims=extra_claims
+    )
     return TokenExchangeResponse(
         access_token=access,
         refresh_token=refresh,

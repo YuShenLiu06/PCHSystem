@@ -40,6 +40,11 @@ export const router = createRouter({
       component: () => import('../views/identity/ClaimBind.vue'),
       meta: { narrow: true, title: '挂接已有账号' },
     },
+    {
+      path: '/mod-auth',
+      component: () => import('../views/identity/ModAuth.vue'),
+      meta: { narrow: true, title: '客户端模组授权' },
+    },
     // 需登录路由（身份页统一在 /me：账号信息 + 绑定 UUID 列表 + 绑定新身份入口）
     { path: '/me', component: () => import('../views/Me.vue'), meta: { title: '我的身份' } },
     {
@@ -56,6 +61,11 @@ export const router = createRouter({
       path: '/parsing/batch',
       component: () => import('../views/parsing/BatchImport.vue'),
       meta: { title: '解析投影' },
+    },
+    {
+      path: '/map',
+      component: () => import('../views/worldmap/WorldMap.vue'),
+      meta: { title: '全服地图', fullBleed: true },
     },
     // admin 模块（仅可见性；真实拒绝靠后端 RBAC 403，R-9/RS-2）
     {

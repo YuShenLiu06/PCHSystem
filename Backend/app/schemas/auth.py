@@ -1,5 +1,6 @@
+from datetime import datetime
 import uuid
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class TokenIssueRequest(BaseModel):
@@ -65,3 +66,36 @@ class MeResponse(BaseModel):
 
 class LastSheetResponse(BaseModel):
     sheet_id: int | None
+
+
+class ModAuthCodeIssueRequest(BaseModel):
+    """签发一次性客户端模组授权码请求。"""
+
+    mod_id: str = Field(
+        default="voxelmap",
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-zA-Z0-9._-]+$",
+        description="模组标识（写入 JWT extra claim，如 voxelmap）",
+    )
+    ttl_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=600,
+        description="授权码有效期（秒），默认 300s，浏览器自动回跳可传 60~120s",
+    )
+
+
+class ModAuthCodeIssueResponse(BaseModel):
+    """一次性客户端模组授权码响应。"""
+
+    code: str
+    mod_id: str
+    expires_in: int
+    expires_at: datetime
+
+
+class ModAuthCodeExchangeRequest(BaseModel):
+    """客户端模组提交一次性授权码换取 JWT 对。"""
+
+    code: str = Field(min_length=4, max_length=32)
