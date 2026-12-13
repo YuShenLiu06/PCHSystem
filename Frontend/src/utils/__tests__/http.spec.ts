@@ -280,4 +280,56 @@ describe('http 响应拦截器 · 401 自动 refresh 续签重放（#42）', () 
     expect(refreshCalls).toBe(1) // 原 401 触发一次 refresh；重放 401 因 _replayed 不再 refresh
     expect(xCalls).toBe(2) // 原请求 + 重放
   })
+
+  it('/auth/refresh 超时或断连（无 response）→ 保留登录态、不踢回 /auth', async () => {
+    mocks.accessToken = 'acc'
+    mocks.refreshToken = 'ref'
+    let refreshCalls = 0
+    http.defaults.adapter = ((config: { url?: string }) => {
+      if (config.url === '/auth/refresh') {
+        refreshCalls++
+        return Promise.reject({ config, isAxiosError: true, code: 'ECONNABORTED', message: 'timeout' })
+      }
+      return reject401(config)
+    }) as AxiosAdapter
+
+    await expect(http.get('/x')).rejects.toMatchObject({ code: 'ECONNABORTED' })
+    expect(refreshCalls).toBe(1)
+    expect(mocks.clear).not.toHaveBeenCalled()
+    expect(mocks.push).not.toHaveBeenCalled()
+  })
+
+  it('/auth/refresh 遇到 502/503/500 网关或服务端异常 → 保留登录态、不踢回 /auth', async () => {
+    for (const status of [502, 503, 500]) {
+      mocks.clear.mockReset()
+      mocks.push.mockReset()
+      mocks.accessToken = 'acc'
+      mocks.refreshToken = 'ref'
+      http.defaults.adapter = ((config: { url?: string }) => {
+        if (config.url === '/auth/refresh') {
+          return Promise.reject({ config, isAxiosError: true, response: { status, data: { detail: 'upstream error' } } })
+        }
+        return reject401(config)
+      }) as AxiosAdapter
+
+      await expect(http.get('/x')).rejects.toMatchObject({ response: { status } })
+      expect(mocks.clear).not.toHaveBeenCalled()
+      expect(mocks.push).not.toHaveBeenCalled()
+    }
+  })
+
+  it('/auth/refresh 返回 403 → 判定凭证失效，清场并跳 /auth', async () => {
+    mocks.accessToken = 'acc'
+    mocks.refreshToken = 'ref-revoked'
+    http.defaults.adapter = ((config: { url?: string }) => {
+      if (config.url === '/auth/refresh') {
+        return Promise.reject({ config, isAxiosError: true, response: { status: 403, data: { detail: 'revoked' } } })
+      }
+      return reject401(config)
+    }) as AxiosAdapter
+
+    await expect(http.get('/x')).rejects.toMatchObject({ response: { status: 403 } })
+    expect(mocks.clear).toHaveBeenCalledTimes(1)
+    expect(mocks.push).toHaveBeenCalledWith('/auth')
+  })
 })
