@@ -15,15 +15,32 @@ export const REASON_LABEL: Record<ScoreReason, string> = {
 </script>
 
 <script setup lang="ts">
+import { useCompactLayout } from '../../composables/useCompactLayout'
 import type { ScoreLedgerEntry } from '../../api/scoring'
 
 // 积分流水纯展示表（DRY）：ScoringAdmin 流水 tab 与 ScoringBalances 下钻抽屉共用。
 // 加载 / 空态 / 错误态 / 分页由父级管理，本组件只负责把 entries 画出来。
+const compact = useCompactLayout(960)
 defineProps<{ entries: ScoreLedgerEntry[] }>()
 </script>
 
 <template>
-  <el-table :data="entries">
+  <div v-if="compact">
+    <details v-for="row in entries" :key="row.id" class="entry">
+      <summary>
+        <span class="pch-note">{{ new Date(row.created_at).toLocaleString() }} · #{{ row.account_id }}</span>
+        <span class="amounts">
+          <strong :class="row.delta.startsWith('-') ? 'pch-text-danger' : 'pch-text-accent'">
+            {{ row.delta.startsWith('-') ? row.delta : '+' + row.delta }}
+          </strong>
+          <span>余额 {{ row.balance_after }}</span>
+        </span>
+      </summary>
+      <p>{{ REASON_LABEL[row.reason] }} · {{ row.sheet_id ? '项目 #' + row.sheet_id : '未关联项目' }}</p>
+      <p v-if="row.note">{{ row.note }}</p>
+    </details>
+  </div>
+  <el-table v-else :data="entries">
     <el-table-column label="时间" width="180" class-name="pch-mono-col">
       <template #default="{ row }">
         {{ new Date(row.created_at).toLocaleString() }}
@@ -61,3 +78,10 @@ defineProps<{ entries: ScoreLedgerEntry[] }>()
     </el-table-column>
   </el-table>
 </template>
+
+<style scoped>
+.entry { padding: 12px 0; border-bottom: 1px solid var(--pch-hairline); overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+.amounts { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
+.entry p { margin-top: 8px; }
+</style>

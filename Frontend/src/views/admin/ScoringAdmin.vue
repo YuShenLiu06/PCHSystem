@@ -10,6 +10,7 @@ import {
   type PlayerOption,
 } from '../../api/scoring'
 import { notifyOk, notifyWarn, notifyErr } from '../../composables/useNotify'
+import { useCompactLayout } from '../../composables/useCompactLayout'
 import { confirmAction } from '../../composables/useConfirm'
 import { extractApiError } from '../../utils/error'
 import PageHeader from '../../components/layout/PageHeader.vue'
@@ -19,6 +20,7 @@ import ScoringBalances from './ScoringBalances.vue'
 // reason 中文标签迁至 ScoreLedgerTable（流水 tab 与下钻抽屉共用，DRY）
 import ScoreLedgerTable, { REASON_LABEL } from './ScoreLedgerTable.vue'
 
+const compact = useCompactLayout(960)
 const DEBIT_REASONS: ReadonlySet<string> = new Set(['manual_adj', 'season_reset'])
 const REASON_OPTIONS: ReadonlyArray<{ value: ScoreReason; label: string; sign: '+' | '−' }> = (
   Object.entries(REASON_LABEL) as Array<[ScoreReason, string]>
@@ -193,30 +195,36 @@ async function onAdjustSubmit(): Promise<void> {
   const amount = adjustForm.amount.toFixed(2) // 恒正字符串（≤2 位小数），方向由 reason 定
   const target = adjustOptions.value.find((o) => o.player_uuid === adjustForm.player_uuid)
   const name = target ? playerLabel(target) : adjustForm.player_uuid
+  const { player_uuid, reason, sheet_id, notify } = adjustForm
+  const note = adjustForm.note.trim()
+  const debit = isDebitReason.value
+  const allow_overdraft = debit && adjustForm.allow_overdraft
+  const action = `${debit ? '扣除' : '增加'} ${amount} 积分`
   const confirmed = await confirmAction({
-    title: '调整积分',
-    message: `${name} ${amountPreview.value}${adjustForm.note.trim() ? `（${adjustForm.note.trim()}）` : ''}`,
-    confirmText: '确认调整',
-    danger: isDebitReason.value,
+    title: '核对积分变动',
+    message: [
+      `玩家　${name}`,
+      `变动　${action}（${REASON_LABEL[reason]}）`,
+      `项目　${sheet_id ? '#' + sheet_id : '未关联'}`,
+      `站内通知　${notify ? '发送' : '不发送'}`,
+      debit && (allow_overdraft ? '允许透支，余额可能变成负数' : '余额不足时不扣除'),
+      note && `备注　${note}`,
+      '入账后将永久保留这条流水',
+    ].filter(Boolean).join('\n'),
+    confirmText: action,
+    danger: debit,
   })
   if (!confirmed) return
 
   submitting.value = true
   try {
     const result = await adminAdjust({
-      items: [
-        {
-          player_uuid: adjustForm.player_uuid,
-          amount,
-          reason: adjustForm.reason,
-          sheet_id: adjustForm.sheet_id ?? null,
-          note: adjustForm.note.trim() || null,
-          // 每次提交新键：防网络层重试重复记账，弹窗内重复确认各自独立成账
-          idempotency_key: crypto.randomUUID(),
-        },
-      ],
-      notify: adjustForm.notify,
-      allow_overdraft: isDebitReason.value && adjustForm.allow_overdraft,
+      items: [{
+        player_uuid, amount, reason, sheet_id: sheet_id ?? null,
+        note: note || null, idempotency_key: crypto.randomUUID(),
+      }],
+      notify,
+      allow_overdraft,
     })
     const r = result.results[0]
     if (r.accepted) {
@@ -303,7 +311,7 @@ onMounted(load)
           v-else-if="entries.length === 0"
           with-mark
           title="暂无积分流水"
-          hint="调整玩家 / 时间筛选，或先做一次积分调整。"
+          hint="请检查玩家和时间筛选条件"
         />
 
         <ScoreLedgerTable v-else v-loading="loading" :entries="entries" />
@@ -312,7 +320,7 @@ onMounted(load)
           v-if="total > 0"
           v-model:current-page="page"
           class="pch-scoring__pager"
-          layout="total, prev, pager, next, jumper"
+          :layout="compact ? 'prev, pager, next' : 'total, prev, pager, next, jumper'" :pager-count="5" :size="compact ? 'small' : 'default'"
           :total="total"
           :page-size="limit"
           @current-change="load"
@@ -325,8 +333,8 @@ onMounted(load)
     </el-tab-pane>
   </el-tabs>
 
-  <el-dialog v-model="adjustVisible" title="调整积分" width="480px">
-    <el-form label-width="88px">
+  <el-dialog v-model="adjustVisible" title="调整积分" width="min(480px, calc(100vw - 32px))">
+    <el-form :label-position="compact ? 'top' : 'right'" label-width="88px" class="adjust-form" @submit.prevent="onAdjustSubmit">
       <el-form-item label="玩家" required>
         <el-select
           v-model="adjustForm.player_uuid"
@@ -373,7 +381,7 @@ onMounted(load)
           v-model="adjustForm.sheet_id"
           :min="1"
           :step="1"
-          placeholder="可选，项目（sheet）id"
+          placeholder="项目编号（可选）"
           class="pch-scoring__full"
         />
       </el-form-item>
@@ -386,11 +394,11 @@ onMounted(load)
         />
       </el-form-item>
       <el-form-item label="站内通知">
-        <el-switch v-model="adjustForm.notify" />
+        <el-switch v-model="adjustForm.notify" aria-label="发送站内通知" />
       </el-form-item>
       <el-form-item v-if="isDebitReason" label="允许透支">
         <div class="pch-scoring__overdraft">
-          <el-switch v-model="adjustForm.allow_overdraft" />
+          <el-switch v-model="adjustForm.allow_overdraft" aria-label="允许透支" />
           <span>开启后余额不足仍可扣成负数</span>
         </div>
       </el-form-item>
@@ -398,7 +406,7 @@ onMounted(load)
     <template #footer>
       <el-button @click="adjustVisible = false">取消</el-button>
       <el-button type="primary" :loading="submitting" @click="onAdjustSubmit">
-        确认调整
+        核对调整
       </el-button>
     </template>
   </el-dialog>
@@ -438,5 +446,15 @@ onMounted(load)
 .pch-scoring__pager {
   margin-top: var(--pch-space-4);
   justify-content: flex-end;
+}
+
+@media (max-width: 640px) {
+  .pch-scoring__filters :deep(.el-form-item) { display: flex; margin: 0 0 12px; }
+  .pch-scoring__filters :deep(.el-form-item:last-child) { margin: 0; }
+  .pch-scoring__filters :deep(.el-form-item__content) { min-width: 0; }
+  .pch-scoring__filters :deep(.el-input), .pch-scoring__player-select { width: 100%; }
+  .adjust-form :deep(.el-form-item) { margin-bottom: 12px; }
+  .adjust-form :deep(.el-form-item__label) { margin-bottom: 4px; }
+  .pch-scoring__pager { justify-content: center; }
 }
 </style>
