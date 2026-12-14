@@ -15,10 +15,13 @@ import {
   type SourceMeResult,
 } from '../api/construction'
 import { extractApiError } from '../utils/error'
+import ErrorState from '../components/feedback/ErrorState.vue'
 
 const router = useRouter()
 const me = ref<MeResponse | null>(null)
 const loading = ref(false)
+const accountFailed = ref(false)
+const roleNames: Record<string, string> = { user: '玩家', player: '玩家', admin: '管理员', owner: '服主' }
 
 // 无绑定玩家的托管管理账号（admin 面板，issue #74）：玩家专属卡片不加载不渲染
 const hasPlayers = computed(() => (me.value?.players.length ?? 0) > 0)
@@ -29,13 +32,30 @@ const bindCode = ref('')
 const binding = ref(false)
 
 async function load(): Promise<void> {
+  if (loading.value) return
   loading.value = true
+  accountFailed.value = false
+  const hadPlayers = hasPlayers.value
   try {
     me.value = await fetchMe()
-  } catch (e: unknown) {
-    ElMessage.error(extractApiError(e) ?? '加载失败')
+    if (!hadPlayers && hasPlayers.value) {
+      void loadConstructionSource()
+      void loadReportEvents()
+      void loadMyConstruction()
+    }
+  } catch {
+    accountFailed.value = true
   } finally {
     loading.value = false
+  }
+}
+
+async function copyUuid(uuid: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(uuid)
+    ElMessage.success('已复制 UUID')
+  } catch {
+    ElMessage.info('请选中 UUID 手动复制')
   }
 }
 
@@ -45,6 +65,7 @@ function openBindDialog(): void {
 }
 
 async function onConfirmBind(): Promise<void> {
+  if (binding.value) return
   const code = bindCode.value.trim()
   if (!code) {
     ElMessage.warning('请输入绑定码')
@@ -113,15 +134,18 @@ const sourceIdInput = ref('')
 const switchingSource = ref(false)
 
 // 个人上报事件流水（report_events：accepted + 所有 skip 原因逐条落库；迭代 5）
-const reportEvents = ref<ReportEventItem[]>([])
+const reportEvents = ref<ReportEventItem[] | null>(null)
+const eventsFailed = ref(false)
 const reportEventsLoading = ref(false)
 
 async function loadReportEvents(): Promise<void> {
+  if (reportEventsLoading.value) return
+  eventsFailed.value = false
   reportEventsLoading.value = true
   try {
     reportEvents.value = await getMyReportEvents(50)
   } catch {
-    // 辅助展示，失败静默
+    eventsFailed.value = true
   } finally {
     reportEventsLoading.value = false
   }
@@ -150,7 +174,13 @@ function describeSource(s: { source_type: string | null; source_id: string | nul
   return `${s.source_type}/${s.source_id ?? '-'}`
 }
 
+const sourceFailed = ref(false)
+const sourceLoading = ref(false)
+
 async function loadConstructionSource(): Promise<void> {
+  if (sourceLoading.value) return
+  sourceLoading.value = true
+  sourceFailed.value = false
   try {
     constructionSource.value = await getMyConstructionSource()
     const a = constructionSource.value.active
@@ -160,7 +190,9 @@ async function loadConstructionSource(): Promise<void> {
     localChoice.value = a.source_type === 'client_mod' ? (a.source_id ?? LOCAL_CHOICE_NEW) : LOCAL_CHOICE_NEW
     if (a.source_type === 'client_mod') sourceIdInput.value = a.source_id ?? ''
   } catch {
-    // 辅助展示，失败静默
+    sourceFailed.value = true
+  } finally {
+    sourceLoading.value = false
   }
 }
 
@@ -198,6 +230,7 @@ async function onSwitchSource(): Promise<void> {
 // 当前施工项目（participants 表当前活跃行；空 ParticipantState = 未加入）
 const myConstruction = ref<MyConstructionResult | null>(null)
 const myConstructionLoading = ref(false)
+const constructionFailed = ref(false)
 const leavingConstruction = ref(false)
 
 /** active.sheet_id 为 truthy → 已加入某项目；否则后端返回空 ParticipantState（未加入/未绑账号）。 */
@@ -206,11 +239,13 @@ const activeConstruction = computed(
 )
 
 async function loadMyConstruction(): Promise<void> {
+  if (myConstructionLoading.value) return
+  constructionFailed.value = false
   myConstructionLoading.value = true
   try {
     myConstruction.value = await getMyConstruction()
   } catch {
-    // 辅助展示，失败静默（401 由拦截器统一处理）
+    constructionFailed.value = true
   } finally {
     myConstructionLoading.value = false
   }
@@ -237,58 +272,55 @@ async function onLeaveConstruction(): Promise<void> {
   }
 }
 
-onMounted(async () => {
-  await load()
-  // 玩家专属面板仅在有绑定身份时加载（player-less 托管账号调了会 401，#74）
-  if (hasPlayers.value) {
-    loadConstructionSource()
-    loadReportEvents()
-    loadMyConstruction()
-  }
-})
+onMounted(load)
 </script>
 
 <template>
-  <div v-loading="loading">
+  <div v-loading="loading" class="pch-me">
+    <ErrorState
+      v-if="accountFailed"
+      :message="me ? '账号信息未更新，以下为上次读取的内容' : '账号信息加载失败'"
+      @retry="load"
+    />
     <!-- 临时账号引导横幅 -->
     <el-alert
       v-if="me?.account.is_temporary"
       title="当前是临时账号"
       type="warning"
       :closable="false"
-      style="margin-bottom: 16px;"
     >
       <template #default>
         <p>请注册永久账号或绑定已有账号，避免数据丢失。</p>
-        <el-space>
+        <div class="pch-me__actions">
           <el-button type="primary" size="small" @click="goToRegister">注册永久账号</el-button>
           <el-button size="small" @click="goToClaim">绑定已有账号</el-button>
-        </el-space>
+        </div>
       </template>
     </el-alert>
 
     <!-- 账号信息 + 绑定入口 -->
-    <el-card style="margin-bottom: 16px;">
+    <el-card v-if="me">
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center;">
+        <div class="pch-me__head">
           <span>账号信息</span>
-          <el-space>
+          <div class="pch-me__actions">
             <el-button size="small" @click="router.push('/mod-auth')">地图模组授权码</el-button>
-            <el-button type="primary" size="small" @click="openBindDialog">绑定新身份</el-button>
-          </el-space>
+          </div>
         </div>
       </template>
-      <div v-if="me">
+      <div class="pch-me__account">
         <p><strong>账号 ID：</strong>{{ me.account.id }}</p>
         <p><strong>用户名：</strong>{{ me.account.username ?? '(未设置)' }}</p>
         <p>
-          <strong>昵称：</strong>
+          <label v-if="editingName" for="me-nickname">昵称</label>
+          <strong v-else>昵称：</strong>
           <span v-if="!editingName">{{ me.account.display_name ?? '(未设置，显示游戏名)' }}</span>
           <el-input
             v-else
+            id="me-nickname"
             v-model="displayNameInput"
             size="small"
-            style="width: 200px; margin-left: 8px;"
+            class="pch-me__nickname"
             maxlength="64"
             placeholder="用于项目贡献/拥有者显示"
             @keyup.enter="saveDisplayName"
@@ -299,34 +331,48 @@ onMounted(async () => {
             <el-button size="small" @click="cancelEditName">取消</el-button>
           </template>
         </p>
-        <p><strong>角色：</strong>{{ me.account.role }}</p>
-        <p><strong>类型：</strong>
-          <el-tag :type="me.account.is_temporary ? 'warning' : 'success'" size="small">
-            {{ me.account.is_temporary ? '临时账号' : '永久账号' }}
-          </el-tag>
-        </p>
+        <p><strong>角色：</strong>{{ roleNames[me.account.role] ?? me.account.role }}</p>
+        <p><strong>类型：</strong>{{ me.account.is_temporary ? '临时账号' : '永久账号' }}</p>
       </div>
     </el-card>
 
-    <!-- 绑定的游戏身份 -->
-    <el-card header="绑定的游戏身份">
-      <el-table v-if="me" :data="me.players" style="width: 100%;">
-        <el-table-column prop="uuid" label="UUID" width="280" />
-        <el-table-column prop="name" label="玩家名" width="160" />
-        <el-table-column prop="role" label="角色" width="120" />
-      </el-table>
-      <el-empty v-if="me && me.players.length === 0" description="暂无绑定的游戏身份">
-        <el-button type="primary" @click="openBindDialog">绑定新身份</el-button>
-      </el-empty>
+    <el-card v-if="me">
+      <template #header>
+        <div class="pch-me__head">
+          <span>绑定的游戏身份</span>
+          <el-button type="primary" size="small" @click="openBindDialog">绑定新身份</el-button>
+        </div>
+      </template>
+      <ul v-if="hasPlayers" class="pch-me__players">
+        <li v-for="player in me.players" :key="player.uuid">
+          <div class="pch-me__player">
+            <strong>{{ player.name }}</strong>
+            <span v-if="player.uuid === me.active_uuid" class="pch-text-accent">当前身份</span>
+            <span class="pch-muted">{{ roleNames[player.role] ?? player.role }}</span>
+          </div>
+          <details>
+            <summary>查看 UUID</summary>
+            <div class="pch-me__actions">
+              <code class="pch-me__uuid">{{ player.uuid }}</code>
+              <el-button size="small" :aria-label="`复制 ${player.name} 的 UUID`" @click="copyUuid(player.uuid)">复制 UUID</el-button>
+            </div>
+          </details>
+        </li>
+      </ul>
+      <p v-else class="pch-muted">暂无绑定的游戏身份</p>
     </el-card>
 
     <!-- 当前施工项目（活跃加入；同一账号同时最多 1 个，后端约束；玩家专属） -->
     <el-card
       v-if="hasPlayers"
       header="当前施工项目"
-      style="margin-top: 16px;"
       v-loading="myConstructionLoading"
     >
+      <ErrorState
+        v-if="constructionFailed"
+        :message="myConstruction ? '施工项目未更新，以下为上次读取的内容' : '当前施工项目加载失败'"
+        @retry="loadMyConstruction"
+      />
       <div v-if="myConstruction && activeConstruction">
         <p>
           <strong>项目：</strong>{{ myConstruction.active.sheet_title ?? ('#' + activeConstruction) }}
@@ -343,14 +389,20 @@ onMounted(async () => {
         <el-button type="danger" plain size="small" :loading="leavingConstruction" @click="onLeaveConstruction">退出施工</el-button>
       </div>
       <div v-else-if="myConstruction" class="pch-muted">
-        当前未加入任何施工项目。在项目备货/施工页点击「加入施工」，或游戏内执行
+        当前未加入任何施工项目。在项目详情中点击「加入本项目施工」，或游戏内执行
         <code>!!PCH construction join</code> 加入。
       </div>
-      <div v-else class="pch-muted">加载中...</div>
+      <div v-else-if="myConstructionLoading" class="pch-muted">正在读取施工项目…</div>
     </el-card>
 
     <!-- 施工上报源（玩家自助切：影响「由谁替你统计施工方块净放置」；玩家专属） -->
-    <el-card v-if="hasPlayers" header="施工上报源" style="margin-top: 16px;">
+    <el-card v-if="hasPlayers" header="施工上报源">
+      <ErrorState
+        v-if="sourceFailed"
+        :message="constructionSource ? '上报源未更新，以下为上次读取的内容' : '施工上报源加载失败'"
+        @retry="loadConstructionSource"
+      />
+      <p v-else-if="sourceLoading" class="pch-muted">正在读取上报源…</p>
       <div v-if="constructionSource">
         <p>
           <strong>当前：</strong>{{ describeSource(constructionSource.active) }}
@@ -365,33 +417,40 @@ onMounted(async () => {
         <el-divider style="margin: 12px 0;" />
         <p style="margin-bottom: 8px;"><strong>切换</strong>（切到客户端 mod 后，官方追踪器将不再替你统计）：</p>
         <div style="display: flex; flex-direction: column; gap: 8px;">
-          <el-radio-group v-model="sourceMode">
-            <el-radio value="server">使用服务器上报（官方追踪器代报）</el-radio>
-            <el-radio value="local">使用本地上报（客户端 mod）</el-radio>
+          <el-radio-group v-model="sourceMode" aria-label="施工上报方式">
+            <el-radio value="server">服务器上报（官方追踪器）</el-radio>
+            <el-radio value="local">本地上报（客户端模组）</el-radio>
           </el-radio-group>
           <template v-if="sourceMode === 'local'">
             <!-- 有休眠源：列表 + 哨兵「新 mod_id」 -->
             <el-radio-group
-              v-if="dormantSources.length > 0"
+              v-if="dormantSources.length > 0 || constructionSource.active.source_type === 'client_mod'"
+              aria-label="客户端模组"
               v-model="localChoice"
               style="display: flex; flex-direction: column; gap: 4px; align-items: flex-start;"
             >
+              <el-radio
+                v-if="constructionSource.active.source_type === 'client_mod' && constructionSource.active.source_id"
+                :value="constructionSource.active.source_id"
+              >{{ constructionSource.active.source_id }}（当前）</el-radio>
               <el-radio
                 v-for="src in dormantSources"
                 :key="src.source_id"
                 :value="src.source_id"
               >{{ src.source_id }}（最近活跃：{{ formatTime(src.last_active_at) }}）</el-radio>
-              <el-radio :value="LOCAL_CHOICE_NEW">使用新 mod_id...</el-radio>
+              <el-radio :value="LOCAL_CHOICE_NEW">使用新模组</el-radio>
             </el-radio-group>
             <!-- 选中「使用新 mod_id」或休眠源为空 → 展开手填 -->
+            <label v-if="localChoice === LOCAL_CHOICE_NEW" for="source-id">模组标识（mod_id）</label>
             <el-input
               v-if="localChoice === LOCAL_CHOICE_NEW"
+              id="source-id"
               v-model="sourceIdInput"
-              placeholder="mod_id（客户端 mod 标识，由模组提供）"
+              placeholder="由客户端模组提供"
               style="max-width: 360px;"
             />
           </template>
-          <el-button type="primary" :loading="switchingSource" style="width: fit-content;" @click="onSwitchSource">切换</el-button>
+          <el-button type="primary" :loading="switchingSource" :disabled="sourceFailed || sourceLoading" style="width: fit-content;" @click="onSwitchSource">切换上报源</el-button>
         </div>
         <el-collapse v-if="constructionSource.history.length > 0" style="margin-top: 12px;">
           <el-collapse-item title="切换历史" name="history">
@@ -412,17 +471,23 @@ onMounted(async () => {
     </el-card>
 
     <!-- 个人上报事件流水（accepted + 所有 skip 原因逐条落库；最近 50 条；迭代 5；玩家专属） -->
-    <el-card v-if="me && hasPlayers" style="margin-top: 16px;">
+    <el-card v-if="me && hasPlayers">
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center;">
+        <div class="pch-me__head">
           <span>我的上报历史</span>
-          <el-button size="small" link :loading="reportEventsLoading" @click="loadReportEvents">刷新</el-button>
+          <el-button v-if="!eventsFailed" size="small" link :loading="reportEventsLoading" @click="loadReportEvents">刷新</el-button>
         </div>
       </template>
-      <div v-if="reportEvents.length === 0" class="pch-muted">
+      <ErrorState
+        v-if="eventsFailed"
+        :message="reportEvents ? '上报历史未更新，以下为上次读取的内容' : '上报历史加载失败'"
+        @retry="loadReportEvents"
+      />
+      <p v-if="reportEventsLoading && !reportEvents" class="pch-muted">正在读取上报历史…</p>
+      <div v-if="reportEvents?.length === 0" class="pch-muted">
         暂无上报事件（含成功与被拒记录）。
       </div>
-      <el-timeline v-else>
+      <el-timeline v-else-if="reportEvents">
         <el-timeline-item
           v-for="(r, idx) in reportEvents"
           :key="idx"
@@ -438,25 +503,23 @@ onMounted(async () => {
             <span class="pch-inline-gap pch-text-danger">被拒：{{ r.reason }}</span>
             <span v-if="r.net_delta !== null && r.net_delta !== 0" class="pch-note pch-inline-gap">（尝试 {{ r.net_delta }}）</span>
           </template>
-          <el-tooltip v-if="r.registry_id" :content="r.registry_id" placement="top">
-            <el-tag size="small" type="info" style="margin-left: 8px;">{{ r.registry_id }}</el-tag>
-          </el-tooltip>
+          <span v-if="r.registry_id" class="pch-registry pch-inline-gap">{{ r.registry_id }}</span>
         </el-timeline-item>
       </el-timeline>
     </el-card>
 
     <!-- 绑定新身份对话框（game_init：游戏 !!PCH bind 出码 → Web 输码） -->
-    <el-dialog v-model="showBindDialog" title="绑定新游戏身份" width="460px">
+    <el-dialog v-model="showBindDialog" title="绑定新游戏身份" width="min(460px, calc(100vw - 32px))">
       <p class="pch-muted pch-lead">
-        请在游戏内执行 <code>!!PCH bind</code> 获取绑定码，然后输入下方完成绑定：
+        将游戏身份绑定到 <strong>{{ me?.account.username || ('账号 #' + me?.account.id) }}</strong>。
+        在游戏内执行 <code>!!PCH bind</code> 获取绑定码
       </p>
-      <el-form label-width="72px">
-        <el-form-item label="绑定码">
+      <el-form label-position="top" @submit.prevent="onConfirmBind">
+        <el-form-item label="6 位绑定码">
           <el-input
             v-model="bindCode"
-            placeholder="输入游戏内显示的 6 位短码"
+            autocomplete="one-time-code"
             maxlength="6"
-            @keyup.enter="onConfirmBind"
           />
         </el-form-item>
       </el-form>
@@ -467,3 +530,86 @@ onMounted(async () => {
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.pch-me {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  overflow-wrap: anywhere;
+}
+
+.pch-me__head,
+.pch-me__actions,
+.pch-me__player {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.pch-me__head {
+  justify-content: space-between;
+}
+
+.pch-me__account,
+.pch-me__players {
+  display: grid;
+  gap: 8px;
+}
+
+.pch-me__actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.pch-me__nickname {
+  max-width: 200px;
+  margin: 0 8px;
+}
+
+.pch-me__players {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pch-me__players li + li {
+  padding-top: 12px;
+  border-top: 1px solid var(--pch-hairline);
+}
+
+.pch-me__players summary {
+  cursor: pointer;
+  width: fit-content;
+  padding: 4px 0;
+  color: var(--pch-text-muted);
+}
+
+.pch-me__uuid {
+  user-select: all;
+}
+
+.pch-me :deep(.pch-error) {
+  padding: 12px;
+  margin-bottom: 8px;
+}
+
+@media (max-width: 600px) {
+  .pch-me :deep(.el-button),
+  .pch-me :deep(.el-input__wrapper) {
+    min-height: 40px;
+  }
+
+  .pch-me__players summary {
+    padding: 10px 0;
+  }
+
+  .pch-me :deep(.el-radio) {
+    white-space: normal;
+    min-height: 40px;
+    height: auto;
+    margin-right: 0;
+    max-width: 100%;
+  }
+}
+</style>
