@@ -255,11 +255,32 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     wrapper.unmount()
   })
 
+  it('旧版后端未提供渲染引擎时不显示选择器，也不提交引擎设置', async () => {
+    const snapshot = await api.getMapSettings()
+    const settings = { ...snapshot.settings, render_engine: undefined, rust_renderer_available: undefined }
+    vi.mocked(api.getMapSettings).mockResolvedValueOnce({ ...snapshot, settings })
+    vi.mocked(api.updateMapSettings).mockResolvedValueOnce(settings)
+    const wrapper = await mountAdmin()
+    await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
+    await wrapper.get('[data-testid="btn-mobile-settings"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('select.wm-engine-select').exists()).toBe(false)
+    await wrapper.get('input[max="3650"]').setValue(7)
+    const save = wrapper.findAll('button').find(b => b.text() === '保存定时与清理设置')
+    await save!.trigger('click')
+    await flushPromises()
+    const [payload] = vi.mocked(api.updateMapSettings).mock.calls[0]
+    expect(payload.version_retention_days).toBe(7)
+    expect(payload.render_engine).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('未保存设置、取消确认或服务端规则改变都不执行清理', async () => {
     const wrapper = await mountAdmin()
     await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
     await wrapper.get('[data-testid="btn-mobile-settings"]').trigger('click')
     await flushPromises()
+    expect(wrapper.find('select.wm-engine-select').exists()).toBe(true)
     const days = wrapper.get('input[max="3650"]')
     const cleanup = wrapper.get('[data-testid="btn-gc-now"]')
     await days.setValue(7)
