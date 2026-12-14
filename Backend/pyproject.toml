@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pchsystem-backend"
-version = "0.11.1"
+version = "0.11.2"
 requires-python = ">=3.11"
 dependencies = [
   # FastAPI 和 Pydantic 共同生成冻结的 OpenAPI。升级时应重新生成并核对工件。
