@@ -67,6 +67,7 @@ flowchart LR
 | Wiki 同步 | 同步日志、失败重试 | wiki-service |
 | 告警中心 | 告警队列、ack/resolve、转白名单复核 | alert-service |
 | 系统设置 | 积分参数（k/α/β/r）、Service Token 管理 | scoring/title-service |
+| 全服地图 | [公开标点前核对受众和坐标](images/waypoint-publication.png)。共享标点供全服发现和订阅，公共标点全服可见。管理员按当前维度渲染。历史清理使用已保存的全服规则，草稿有变更时须先保存或放弃。 | worldmap |
 
 ## 3. 关键交互流程
 
