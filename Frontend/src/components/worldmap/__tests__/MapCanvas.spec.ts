@@ -1,6 +1,7 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import MapCanvas from '../MapCanvas.vue'
+import { fetchTileBlob, evictTileCache, type TileEntry, type TileVersionEntry } from '../../../api/worldmap'
 import type { MapCamera } from '../../../utils/worldmapCoords'
 
 function makePointerEvent(
@@ -113,5 +114,268 @@ describe('MapCanvas multi-touch & mobile gestures', () => {
     canvas.dispatchEvent(makePointerEvent('pointercancel', { pointerId: 1, clientX: 120, clientY: 120 }))
 
     expect(wrapper.emitted('pick-coord')).toBeUndefined()
+  })
+})
+
+vi.mock('../../../api/worldmap', () => ({
+  fetchTileBlob: vi.fn(),
+  evictTileCache: vi.fn(),
+}))
+
+function tile(hash: string, tx = 0): TileEntry {
+  return {
+    z: 0, tx, ty: 0, content_hash: hash, file_path: hash, version_no: 1, revision: 1,
+    lit_chunk_count: 1, last_contributor_account_id: null,
+    last_contributor_name: null, updated_at: '2026-12-14T00:00:00Z',
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+describe('地图瓦片刷新', () => {
+  const decode = vi.fn()
+  const fetch = vi.mocked(fetchTileBlob)
+
+  beforeEach(() => {
+    fetch.mockResolvedValue(new Blob(['tile']))
+    vi.stubGlobal('createImageBitmap', decode)
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    vi.stubGlobal('cancelAnimationFrame', () => {})
+  })
+
+  afterEach(() => {
+    vi.resetAllMocks()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  function scene(tiles: TileEntry[]) {
+    let frame: FrameRequestCallback | undefined
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      frame = callback
+      return 1
+    })
+    const drawImage = vi.fn()
+    const ctx = {
+      setTransform: vi.fn(), fillRect: vi.fn(), drawImage, save: vi.fn(), restore: vi.fn(),
+      beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
+      setLineDash: vi.fn(), strokeRect: vi.fn(),
+    }
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(ctx as unknown as CanvasRenderingContext2D)
+    const wrapper = mount(MapCanvas, {
+      props: {
+        dimensionKey: 'minecraft:overworld', tilesByZoom: { 0: tiles },
+        camera: { centerX: 256, centerZ: 128, pxPerBlock: 2 },
+        chunkMetaMap: new Map(), waypoints: [], showChunkGrid: false,
+        pickCoordMode: false, previewVersion: null,
+      },
+    })
+    function draw() {
+      const current = frame
+      frame = undefined
+      expect(current).toBeDefined()
+      drawImage.mockClear()
+      current!(0)
+      return drawImage.mock.calls.map(([bitmap]) => bitmap)
+    }
+    return { wrapper, draw }
+  }
+
+  it('新图下载和解码期间保留旧图，未变的瓦片复用位图', async () => {
+    const old = { close: vi.fn() }
+    const same = { close: vi.fn() }
+    const fresh = { close: vi.fn() }
+    const download = deferred<Blob>()
+    const decoding = deferred<typeof fresh>()
+    decode.mockResolvedValueOnce(old).mockResolvedValueOnce(same).mockReturnValueOnce(decoding.promise)
+    const { wrapper, draw } = scene([tile('old'), tile('same', 1)])
+    draw()
+    await flushPromises()
+    expect(draw()).toEqual([old, same])
+
+    fetch.mockReturnValueOnce(download.promise)
+    const next = [tile('new'), { ...tile('same', 1), revision: 2 }]
+    await wrapper.setProps({ tilesByZoom: { 0: next } })
+    expect(draw()).toEqual([old, same])
+    download.resolve(new Blob(['new']))
+    await flushPromises()
+    await wrapper.setProps({ tilesByZoom: { 0: [...next] } })
+    expect(draw()).toEqual([old, same])
+    expect(old.close).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledTimes(3)
+
+    decoding.resolve(fresh)
+    await flushPromises()
+    expect(draw()).toEqual([fresh, same])
+    expect(old.close).toHaveBeenCalledTimes(1)
+    expect(same.close).not.toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('新索引删除坐标就移除旧图，迟到的解码结果不能使其重新出现', async () => {
+    const old = { close: vi.fn() }
+    const late = { close: vi.fn() }
+    const decoding = deferred<typeof late>()
+    decode.mockResolvedValueOnce(old).mockReturnValueOnce(decoding.promise)
+    const { wrapper, draw } = scene([tile('old')])
+    draw()
+    await flushPromises()
+    await wrapper.setProps({ tilesByZoom: { 0: [tile('new')] } })
+    expect(draw()).toEqual([old])
+    await flushPromises()
+    await wrapper.setProps({ tilesByZoom: { 0: [] } })
+    expect(draw()).toEqual([])
+    expect(old.close).toHaveBeenCalledTimes(1)
+    decoding.resolve(late)
+    await flushPromises()
+    expect(late.close).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ tilesByZoom: { 0: [tile('third')] } })
+    expect(draw()).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('切换维度再返回时，同哈希旧请求的迟到结果不能替换新图', async () => {
+    const late = { close: vi.fn() }
+    const other = { close: vi.fn() }
+    const fresh = { close: vi.fn() }
+    const decoding = deferred<typeof late>()
+    decode.mockReturnValueOnce(decoding.promise).mockResolvedValueOnce(other).mockResolvedValueOnce(fresh)
+    const { wrapper, draw } = scene([tile('same')])
+    draw()
+    await flushPromises()
+    await wrapper.setProps({ dimensionKey: 'minecraft:the_end' })
+    expect(draw()).toEqual([])
+    await flushPromises()
+    expect(draw()).toEqual([other])
+    await wrapper.setProps({ dimensionKey: 'minecraft:overworld' })
+    expect(draw()).toEqual([])
+    expect(other.close).toHaveBeenCalledTimes(1)
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    decoding.resolve(late)
+    await flushPromises()
+    expect(draw()).toEqual([fresh])
+    expect(late.close).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('新版解码失败时仅清除损坏文件，继续绘制旧图', async () => {
+    const old = { close: vi.fn() }
+    decode.mockResolvedValueOnce(old).mockRejectedValueOnce(new Error('解码失败'))
+    const { wrapper, draw } = scene([tile('old')])
+    draw()
+    await flushPromises()
+    await wrapper.setProps({ tilesByZoom: { 0: [tile('bad')] } })
+    expect(draw()).toEqual([old])
+    await flushPromises()
+    expect(evictTileCache).toHaveBeenCalledWith('minecraft:overworld', 0, 0, 0, undefined, 'bad')
+    await wrapper.setProps({ camera: { centerX: 255, centerZ: 128, pxPerBlock: 2 } })
+    expect(draw()).toEqual([old])
+    expect(old.close).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('远景按负坐标所属父图比较版本，只补视口内更新或缺父图的区域，直至父图解码', async () => {
+    const parent = { ...tile('parent', -1), z: -2, revision: 5 }
+    const children = [
+      { ...tile('new', -1), z: -1, revision: 6 },
+      { ...tile('covered', -2), z: -1, revision: 5 },
+      { ...tile('outside', -3), z: -1, revision: 9 },
+      { ...tile('missing', -1), z: -1, ty: -1, revision: 7 },
+    ]
+    const old = { close: vi.fn() }
+    const fresh = { close: vi.fn() }
+    const missing = { close: vi.fn() }
+    const newer = { close: vi.fn() }
+    const decoding = deferred<typeof fresh>()
+    decode.mockResolvedValueOnce(old).mockResolvedValueOnce(missing)
+      .mockResolvedValueOnce(newer).mockReturnValueOnce(decoding.promise)
+    const { wrapper, draw } = scene([])
+    await wrapper.setProps({
+      camera: { centerX: -512, centerZ: 256, pxPerBlock: 0.2 },
+      tilesByZoom: { [-2]: [parent] },
+    })
+    draw()
+    await flushPromises()
+    expect(draw()).toEqual([old])
+    await wrapper.setProps({ tilesByZoom: { [-2]: [parent], [-1]: children } })
+    expect(draw()).toEqual([old])
+    await flushPromises()
+    expect(draw()).toEqual([old, missing, newer])
+    expect(fetch.mock.calls.map((args) => args[5])).toEqual(['parent', 'missing', 'new'])
+
+    const next = { ...parent, content_hash: 'fresh', revision: 8 }
+    await wrapper.setProps({ tilesByZoom: { [-2]: [next], [-1]: children } })
+    expect(draw()).toEqual([old, missing, newer])
+    await flushPromises()
+    await wrapper.setProps({ camera: { centerX: -511, centerZ: 256, pxPerBlock: 0.2 } })
+    expect(draw()).toEqual([old, missing, newer])
+    decoding.resolve(fresh)
+    await flushPromises()
+    expect(draw()).toEqual([fresh, missing])
+    expect(fetch).toHaveBeenCalledTimes(4)
+    wrapper.unmount()
+  })
+
+  it('历史预览不会叠加当前 z−1 补图', async () => {
+    const version: TileVersionEntry = {
+      ...tile('old'), id: 7, z: -3, dimension_key: 'minecraft:overworld',
+      storage_kind: 'full', changed_pixels: null, file_size_bytes: 100,
+      contributor_account_id: null, contributor_name: null, trigger_reason: 'manual',
+      source_timestamp: '2026-12-14T00:00:00Z', created_at: '2026-12-14T00:00:00Z',
+      note: null, is_current: false,
+    }
+    const preview = { close: vi.fn() }
+    decode.mockResolvedValueOnce(preview)
+    const { wrapper, draw } = scene([])
+    await wrapper.setProps({
+      camera: { centerX: 256, centerZ: 256, pxPerBlock: 0.1 },
+      tilesByZoom: {
+        [-3]: [{ ...tile('parent'), z: -3 }],
+        [-1]: [{ ...tile('new'), z: -1, revision: 9 }],
+      },
+      previewVersion: version,
+    })
+    draw()
+    await flushPromises()
+    expect(draw()).toEqual([preview])
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledWith('minecraft:overworld', -3, 0, 0, 1, undefined)
+    wrapper.unmount()
+  })
+
+  it('最远层没有父图时优先补最新区域，最多六路并发，满缓存重绘无重复下载', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(840)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(760)
+    const children = Array.from({ length: 1280 }, (_, index) => ({
+      ...tile(String(index), index % 40 - 20), ty: Math.floor(index / 40) - 16, z: -1, revision: index,
+    }))
+    const gate = deferred<Blob>()
+    fetch.mockReturnValue(gate.promise)
+    decode.mockImplementation(async () => ({ close() {} }))
+    const { wrapper, draw } = scene([])
+    await wrapper.setProps({
+      camera: { centerX: 0, centerZ: 0, pxPerBlock: 0.04 },
+      tilesByZoom: { [-1]: children },
+    })
+    expect(draw()).toEqual([])
+    expect(fetch).not.toHaveBeenCalled()
+    await wrapper.setProps({ tilesByZoom: { [-4]: [], [-1]: children } })
+    expect(draw()).toEqual([])
+    expect(fetch).toHaveBeenCalledTimes(6)
+    expect(fetch.mock.calls[0][5]).toBe('1279')
+    gate.resolve(new Blob(['data']))
+    await flushPromises()
+    expect(draw()).toHaveLength(1200)
+    await wrapper.setProps({ tilesByZoom: { [-4]: [], [-1]: [...children] } })
+    expect(draw()).toHaveLength(1200)
+    expect(fetch).toHaveBeenCalledTimes(1200)
+    wrapper.unmount()
   })
 })

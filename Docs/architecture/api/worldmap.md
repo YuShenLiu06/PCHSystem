@@ -78,8 +78,11 @@ Linux 上 `WORLDMAP_CPU_EXCLUDE` 可指定游戏服保留的 CPU，例如 `0-3`�
 |---|---|---|
 | `GET /v1/map/settings` | `get_current_viewer` | 查看 `worldmap.*` 定时覆盖/清理设置、存储统计（全图/Diff 数与占用字节）及最近 10 次 `render_runs` 记录 |
 | `PATCH /v1/map/settings` | `require_role("admin")` | 运行时修改刷新周期、同步开关、`enable_pixel_delta`、`version_retention_count`、`version_retention_days`、`gc_interval_hours` |
+| `GET /v1/map/admin/render-progress` | `require_role("admin")` | 查看当前任务阶段、处理数量和最近一次结果 |
 | `POST /v1/map/admin/render-now` | `require_role("admin")` | 立即执行一次服务器 `.mca` 渲染与覆盖（支持 `dimension_key`、`force`、`discover_from_world`）。`background=true` 时立即返回运行状态，已有任务时返回 409 |
 | `POST /v1/map/admin/gc-now` | `require_role("admin")` | 立即按保留策略执行二阶段引用计数清理（裁剪过期版本行、删除零引用旧文件与残留 `.tmp/`），返回释放统计 |
+
+网页首次打开地图、切换维度时定位到 X=0、Z=0，点「居中」可查看已探索区域中心。渲染期间仅轮询进度，点「刷新」时才拉取最新地图。远景手动刷新可用已提交的 z-1 瓦片补上尚未汇总到 z-2 至 z-4 的区域。任务结束后核对各维度版本，只有当前维度发生变化时才同步地图。更新不移动视角，新瓦片解码完毕前保留旧图。
 
 ---
 
