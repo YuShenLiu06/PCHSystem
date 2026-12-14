@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import ViewerIdentity, get_current_viewer, require_role
+from app.api.deps import ViewerIdentity, get_current_viewer, require_role, require_service_token
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.models.user import WebAccount
@@ -14,6 +14,8 @@ from app.schemas.worldmap import (
     RenderProgressResponse,
     RenderRunBrief,
     RenderSettingsResponse,
+    ServerPresenceRequest,
+    ServerPresenceResponse,
     WorldMapGcResponse,
     WorldMapSettings,
     WorldMapSettingsUpdate,
@@ -43,6 +45,8 @@ async def get_map_settings(
         settings=snap,
         recent_runs=runs,
         next_scheduled_at=scheduler.next_scheduled_at,
+        scheduler_state=scheduler.scheduler_state(snap.auto_render_enabled),
+        online_players=scheduler.online_players,
         world_source_configured=bool(s.mc_world_root.strip()),
         map_data_configured=bool(s.map_data_root.strip()),
         storage_stats=stats,
@@ -57,7 +61,31 @@ async def patch_map_settings(
 ) -> WorldMapSettings:
     updated = await worldmap_repo.update_settings(session, body)
     await session.commit()
+    scheduler.notify_settings_changed()
     return updated
+
+
+@router.post(
+    "/server-presence",
+    response_model=ServerPresenceResponse,
+    summary="MCDR 上报服务器在线玩家数与运行状态（无人时自动暂停渲染计时器并释放内存）",
+)
+async def post_server_presence(
+    body: ServerPresenceRequest,
+    _svc: None = Depends(require_service_token),
+    session: AsyncSession = Depends(get_session),
+) -> ServerPresenceResponse:
+    scheduler.update_server_presence(
+        body.online_players, server_running=body.server_running
+    )
+    snap = await worldmap_repo.get_settings_snapshot(session)
+    effective_online = scheduler.online_players or 0
+    return ServerPresenceResponse(
+        online_players=effective_online,
+        server_running=body.server_running,
+        scheduler_state=scheduler.scheduler_state(snap.auto_render_enabled),
+        next_scheduled_at=scheduler.next_scheduled_at,
+    )
 
 
 @router.post(

@@ -13,6 +13,7 @@ from app.api.deps import get_map_sync_account
 from app.core.db import get_session
 from app.models.user import WebAccount
 from app.repositories import worldmap_repo
+from app.services.worldmap.service import scheduler
 from app.schemas.worldmap import (
     ChunkSyncRequest,
     ChunkSyncResponse,
@@ -48,6 +49,7 @@ async def post_sync_chunks(
         )
     )
     await session.commit()
+    scheduler.note_player_activity()
     return ChunkSyncResponse(
         dimension_key=body.dimension_key,
         newly_lit=newly_lit,

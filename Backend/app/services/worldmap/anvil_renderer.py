@@ -797,3 +797,11 @@ def convert_png_to_lossless_webp(content_hash: str, png_bytes: bytes) -> bytes:
         while len(_WEBP_CACHE) > _WEBP_CACHE_MAX:
             _WEBP_CACHE.popitem(last=False)
     return webp_bytes
+
+
+def clear_webp_cache() -> int:
+    """清空内存中的无损 WebP 瓦片缓存，返回释放的条目数。"""
+    with _WEBP_CACHE_LOCK:
+        count = len(_WEBP_CACHE)
+        _WEBP_CACHE.clear()
+        return count

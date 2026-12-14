@@ -431,5 +431,15 @@ class ModBlockColorResolver:
 
             return self._colors_view
 
+    def clear_memory_cache(self) -> int:
+        """清空常驻内存的外置色表与 JAR 索引（保留磁盘缓存，下次渲染时按需重载）。"""
+        with self._lock:
+            count = len(self._colors) + len(self._unresolved)
+            self._colors.clear()
+            self._unresolved.clear()
+            self._ns_jar_index = None
+            self._loaded_cache_path = ""
+            return count
+
 
 default_resolver = ModBlockColorResolver()

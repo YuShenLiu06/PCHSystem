@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 import multiprocessing as mp
 import os
@@ -43,6 +44,7 @@ from app.schemas.worldmap import (
 )
 from app.services.worldmap.anvil_renderer import (
     PYRAMID_MIN_Z,
+    clear_webp_cache,
     encode_reverse_delta_png,
     list_available_world_chunks,
     read_mca_chunk_timestamps_batch,
@@ -51,6 +53,7 @@ from app.services.worldmap.anvil_renderer import (
     render_z0_tile_png,
     resolve_region_dir,
 )
+from app.services.worldmap.mod_colors import default_resolver as mod_color_resolver
 from app.services.worldmap.rust_bridge import (
     find_rust_renderer_bin,
     render_parent_batch_rust,
@@ -1368,28 +1371,159 @@ async def run_version_gc(
 # ===========================================================================
 
 
-class WorldMapScheduler:
-    """固定间隔后台调度器：按 ``worldmap.refresh_interval_seconds`` 周期执行覆盖渲染，并按小时定时 GC。"""
+def release_idle_render_memory() -> dict[str, int]:
+    """服务器无人休眠时释放常驻渲染缓存并触发一次 GC。"""
+    webp_cleared = clear_webp_cache()
+    mod_colors_cleared = mod_color_resolver.clear_memory_cache()
+    gc_collected = gc.collect()
+    return {
+        "webp_cleared": webp_cleared,
+        "mod_colors_cleared": mod_colors_cleared,
+        "gc_collected": gc_collected,
+    }
 
-    def __init__(self) -> None:
+
+class WorldMapScheduler:
+    """固定间隔后台调度器：按 ``worldmap.refresh_interval_seconds`` 周期执行覆盖渲染，并按小时定时 GC。
+
+    当已接入 MCDR 在线人数上报且服务器内无人（或服务端已停止 / 心跳超时）时，
+    自动停止渲染倒计时并释放渲染内存缓存，协程纯事件挂起直至玩家再次上线。
+    """
+
+    def __init__(self, *, presence_ttl_seconds: int = 180) -> None:
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._wake_event: Optional[asyncio.Event] = None
         self._next_scheduled_at: Optional[datetime] = None
         self._last_gc_at: Optional[datetime] = None
+        self._presence_ttl_seconds = max(30, presence_ttl_seconds)
+        self._online_players: Optional[int] = None
+        self._server_running: bool = True
+        self._presence_updated_at: Optional[datetime] = None
+        self._last_explicit_zero_at: Optional[datetime] = None
+        self._idle_paused: bool = False
+        self._memory_released_for_idle: bool = False
 
     @property
     def next_scheduled_at(self) -> Optional[datetime]:
         return self._next_scheduled_at
 
+    @property
+    def online_players(self) -> Optional[int]:
+        """当前已知在线玩家数；未接入 MCDR 上报时返回 ``None``，心跳超时后视为 ``0``。"""
+        if self._online_players is None:
+            return None
+        if not self._server_running:
+            return 0
+        if self._online_players > 0 and self._presence_updated_at is not None:
+            age = (_now_utc() - self._presence_updated_at).total_seconds()
+            if age > self._presence_ttl_seconds:
+                return 0
+        return self._online_players
+
+    @property
+    def is_idle_paused(self) -> bool:
+        return self._idle_paused or self._should_pause_for_no_players()
+
+    def _should_pause_for_no_players(self) -> bool:
+        count = self.online_players
+        return count is not None and count <= 0
+
+    def scheduler_state(
+        self, auto_render_enabled: bool
+    ) -> Literal["running", "paused_no_players", "disabled"]:
+        if not auto_render_enabled:
+            return "disabled"
+        if self._should_pause_for_no_players():
+            return "paused_no_players"
+        return "running"
+
+    def _wake_loop(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
+
+    def update_server_presence(
+        self, online_players: int, *, server_running: bool = True
+    ) -> bool:
+        """更新 MCDR 上报的服务器在线人数与运行状态。
+
+        返回 ``True`` 表示状态发生变更（进入休眠或从休眠唤醒）。
+        """
+        was_paused = self._should_pause_for_no_players()
+        now = _now_utc()
+        normalized_count = max(0, int(online_players)) if server_running else 0
+        self._online_players = normalized_count
+        self._server_running = bool(server_running)
+        self._presence_updated_at = now
+        if normalized_count == 0:
+            self._last_explicit_zero_at = now
+            self._next_scheduled_at = None
+        else:
+            self._last_explicit_zero_at = None
+
+        now_paused = self._should_pause_for_no_players()
+        if now_paused and not was_paused:
+            self._idle_paused = True
+            self._release_idle_memory_once()
+            self._wake_loop()
+            return True
+        if not now_paused and was_paused:
+            self._idle_paused = False
+            self._memory_released_for_idle = False
+            self._wake_loop()
+            return True
+        if now_paused and not self._memory_released_for_idle:
+            self._idle_paused = True
+            self._release_idle_memory_once()
+            self._wake_loop()
+        return False
+
+    def note_player_activity(self) -> None:
+        """客户端模组上报区块探索时刷新活跃状态（防止 MCDR 心跳偶发丢包导致误暂停）。"""
+        now = _now_utc()
+        if self._online_players is None:
+            return
+        if self._last_explicit_zero_at is not None:
+            if (now - self._last_explicit_zero_at).total_seconds() < 10:
+                return
+        if self._online_players <= 0 or not self._server_running:
+            self._online_players = 1
+            self._server_running = True
+            self._idle_paused = False
+            self._memory_released_for_idle = False
+            self._presence_updated_at = now
+            self._wake_loop()
+        else:
+            self._presence_updated_at = now
+
+    def notify_settings_changed(self) -> None:
+        """管理员更新定时开关或刷新间隔后唤醒调度循环立即生效。"""
+        self._wake_loop()
+
+    def _release_idle_memory_once(self) -> None:
+        if self._memory_released_for_idle:
+            return
+        self._memory_released_for_idle = True
+        stats = release_idle_render_memory()
+        logger.info(
+            "worldmap scheduler paused (no online players); released webp=%d mod_colors=%d gc=%d",
+            stats["webp_cleared"],
+            stats["mod_colors_cleared"],
+            stats["gc_collected"],
+        )
+
     def start(self) -> None:
         if self._task is not None and not self._task.done():
             return
         self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop(), name="worldmap-scheduler")
 
     async def stop(self) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
+        if self._wake_event is not None:
+            self._wake_event.set()
         if self._task is not None:
             self._task.cancel()
             try:
@@ -1399,9 +1533,49 @@ class WorldMapScheduler:
             self._task = None
         self._next_scheduled_at = None
 
+    async def _wait_stop_or_wake(self, timeout: Optional[float] = None) -> Literal["stop", "wake", "timeout"]:
+        assert self._stop_event is not None and self._wake_event is not None
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        wake_task = asyncio.create_task(self._wake_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {stop_task, wake_task},
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if self._stop_event.is_set():
+                return "stop"
+            if wake_task in done:
+                self._wake_event.clear()
+                return "wake"
+            return "timeout"
+        except asyncio.CancelledError:
+            stop_task.cancel()
+            wake_task.cancel()
+            raise
+
     async def _loop(self) -> None:
-        assert self._stop_event is not None
+        assert self._stop_event is not None and self._wake_event is not None
         while not self._stop_event.is_set():
+            if self._should_pause_for_no_players():
+                self._idle_paused = True
+                self._next_scheduled_at = None
+                self._release_idle_memory_once()
+                outcome = await self._wait_stop_or_wake(timeout=None)
+                if outcome == "stop":
+                    break
+                continue
+
+            self._idle_paused = False
+            self._memory_released_for_idle = False
+
             interval = get_settings().worldmap_refresh_interval_seconds
             auto_enabled = get_settings().worldmap_auto_render_enabled
             try:
@@ -1416,11 +1590,15 @@ class WorldMapScheduler:
             self._next_scheduled_at = (
                 _now_utc() + timedelta(seconds=interval) if auto_enabled else None
             )
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+            outcome = await self._wait_stop_or_wake(timeout=interval)
+            if outcome == "stop":
                 break
-            except asyncio.TimeoutError:
-                pass
+            if outcome == "wake":
+                # 人数变更（含变 0）或设置变更，立刻重评估状态而不误触发渲染
+                continue
+
+            if self._should_pause_for_no_players():
+                continue
 
             settings = get_settings()
             if not settings.map_data_root or not settings.map_data_root.strip():
@@ -1429,7 +1607,7 @@ class WorldMapScheduler:
             try:
                 async with async_session_factory() as session:
                     snap = await worldmap_repo.get_settings_snapshot(session)
-                    if snap.auto_render_enabled:
+                    if snap.auto_render_enabled and not self._should_pause_for_no_players():
                         await run_render_cycle(session, trigger_reason="scheduled")
                     gc_due = self._last_gc_at is None or (
                         _now_utc() - self._last_gc_at

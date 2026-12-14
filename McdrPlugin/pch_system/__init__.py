@@ -78,6 +78,7 @@ def on_load(serv: PluginServerInterface, prev):
     # 事件监听（S-1：https://docs.mcdreforged.com/zh-cn/latest/plugin_dev/event.html）
     serv.register_event_listener("mcdr.player_joined", notifier.on_player_joined)
     serv.register_event_listener("mcdr.player_left", notifier.on_player_left)
+    serv.register_event_listener("mcdr.server_stop", notifier.on_server_stop)
 
     # 兜底：若服务端已启动，用 rcon 'list' 初始化当前在线玩家（重启插件时补齐集合）
     notifier.init_online_from_rcon(serv)
