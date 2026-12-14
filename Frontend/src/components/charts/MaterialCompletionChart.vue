@@ -104,12 +104,12 @@ const option = computed<Option>(() => ({
       return `<div>${fullName}</div><div>净放置 ${formatQty(d?.net ?? 0)} · 需求 ${formatQty(d?.need ?? 0)} = ${pctText}</div><div>我的贡献 ${formatQty(d?.mine ?? 0)}</div>`
     },
   },
-  grid: { left: 40, right: 20, top: 20, bottom: 60, containLabel: true },
+  grid: { left: 8, right: 20, top: 32, bottom: 16, containLabel: true },
   xAxis: {
     ...theme.value.axis,
     type: 'category',
     data: axisLabels.value,
-    axisLabel: { ...(theme.value.axis.axisLabel as object), rotate: 30 },
+    axisLabel: { ...(theme.value.axis.axisLabel as object), rotate: 30, hideOverlap: true },
     splitLine: { show: false },
   },
   yAxis: { ...theme.value.axis, type: 'value', name: '完成度 %', max: 100 },
@@ -146,18 +146,18 @@ function onPageChange(p: number): void {
 
 <template>
   <div v-if="items.length > 0">
-    <v-chart :option="option" autoresize style="height: 300px;" />
+    <v-chart :option="option" autoresize style="height: 248px;" />
     <div style="display: flex; justify-content: center; margin-top: 12px;">
       <el-pagination
         :current-page="currentPage"
         :page-size="PAGE_SIZE"
         :total="sorted.length"
-        layout="prev, pager, next"
+        :pager-count="5" layout="prev, pager, next"
         :hide-on-single-page="sorted.length <= PAGE_SIZE"
         small
         @current-change="onPageChange"
       />
     </div>
   </div>
-  <el-empty v-else description="暂无材料数据（项目无 lock/progress 行或未上报）" />
+  <el-empty v-else description="暂无材料数据，请检查材料清单和上报记录" />
 </template>
