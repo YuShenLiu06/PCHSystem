@@ -314,33 +314,31 @@ def test_mod_block_color_resolver_on_demand_and_negative_cache(tmp_path: Path):
     assert colors2["railways:invisible_gadget"] == (30, 180, 90)
 
 
-def test_resolve_render_workers_clamping():
-    from app.services.worldmap.service import _resolve_render_workers
+def test_resolve_render_workers_clamping(monkeypatch):
+    from app.services.worldmap import render_worker
 
-    auto = _resolve_render_workers(0)
+    monkeypatch.setattr(render_worker, "_cpu_budget", lambda: 16)
+    auto = render_worker.render_parallelism(0, rust=False)
     assert 1 <= auto <= 4
-    assert _resolve_render_workers(-3) == auto
-    assert _resolve_render_workers(1) == 1
-    assert _resolve_render_workers(6) == 6
-    assert _resolve_render_workers(64) == 8
+    assert render_worker.render_parallelism(-3, rust=False) == auto
+    assert render_worker.render_parallelism(1, rust=False) == 1
+    assert render_worker.render_parallelism(6, rust=False) == 6
+    assert render_worker.render_parallelism(64, rust=False) == 8
+    assert render_worker.render_parallelism(64, rust=True) == 16
 
 
 def test_group_and_order_dirty_tiles_aligns_2x2_and_prioritizes_unrendered():
-    from datetime import datetime, timedelta, timezone
-    from app.services.worldmap.service import _group_and_order_dirty_tiles
+    from app.services.worldmap.tile_plan import plan_tiles_python
 
-    base = datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
-    # 组 A (z-1=(0,0)): (0,0) 未渲染 t+10s, (1,1) 已渲染 t+1s -> 组 A 含未渲染，优先级最高且 2 张紧邻
-    # 组 B (z-1=(2,0)): (4,0) 未渲染 t+20s, (5,0) 未渲染 t+25s -> 组 B 次之且 2 张紧邻
-    # 组 C (z-1=(1,0)): (2,0) 已渲染 t+0s (脏) -> 组 C 排最后
+    # 新的渲染快照以微秒为单位。A 组未渲染 t+10，B 组 t+20 和 t+25，C 组已渲染。
     rows = [
-        (1, 0, 0, 0, 0, 1, base + timedelta(seconds=10), base, None, None, None, True),
-        (2, 32, 0, 2, 0, 1, base, base, base, None, None, True),
-        (3, 64, 0, 4, 0, 1, base + timedelta(seconds=20), base, None, None, None, True),
-        (4, 16, 16, 1, 1, 1, base, base, base + timedelta(seconds=1), None, None, True),
-        (5, 80, 0, 5, 0, 1, base + timedelta(seconds=25), base, None, None, None, True),
+        (1, 0, 0, 1, 10, 0, None, None, None, True),
+        (2, 32, 0, 1, 0, 0, 0, None, None, True),
+        (3, 64, 0, 1, 20, 0, None, None, None, True),
+        (4, 16, 16, 1, 0, 0, 1, None, None, True),
+        (5, 80, 0, 1, 25, 0, None, None, None, True),
     ]
-    _, ordered = _group_and_order_dirty_tiles(rows, force=False)
+    ordered = [(p.tx, p.ty) for p in plan_tiles_python(rows, force=False)]
     assert ordered == [(0, 0), (1, 1), (4, 0), (5, 0), (2, 0)]
 
 

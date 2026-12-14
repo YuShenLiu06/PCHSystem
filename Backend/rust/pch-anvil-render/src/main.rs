@@ -6,12 +6,15 @@
 mod colors;
 mod mca;
 mod nbt;
+mod plan;
 mod render;
 
 use colors::ColorLookup;
 use mca::{resolve_region_dir, RegionData};
 use rayon::prelude::*;
-use render::{render_and_write_parent_tile, render_and_write_z0_tile, slugify_dimension, TileScratch};
+use render::{
+    render_and_write_parent_tile, render_and_write_z0_tile, slugify_dimension, TileScratch,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -76,32 +79,40 @@ struct ParentOutputLine {
     size_bytes: usize,
 }
 
-fn build_pool(workers: usize) -> rayon::ThreadPool {
-    let mut builder = rayon::ThreadPoolBuilder::new();
-    if workers > 0 {
-        builder = builder.num_threads(workers.clamp(1, 16));
+fn worker_count(requested: usize, available: usize) -> usize {
+    let limit = available.clamp(1, 64);
+    if requested == 0 {
+        limit
+    } else {
+        requested.min(limit)
     }
-    builder.build().expect("failed to build rayon thread pool")
 }
 
-fn main() {
-    let mut input = String::new();
-    if let Err(e) = io::stdin().read_to_string(&mut input) {
-        eprintln!("stdin read error: {}", e);
-        std::process::exit(2);
+fn build_pool(workers: usize) -> Result<rayon::ThreadPool, String> {
+    // Linux 下 available_parallelism 会考虑子进程继承的 CPU 亲和性和配额。
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count(workers, available))
+        .build()
+        .map_err(|e| format!("无法创建渲染线程池: {e}"))
+}
+
+fn run(input: String) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Header<'a> {
+        mode: &'a str,
     }
-
-    let req: Request = match serde_json::from_str(&input) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("invalid json request: {}", e);
-            std::process::exit(2);
-        }
-    };
-
+    // 大型区块数组直接解析为强类型，避免 serde 内部标签枚举为每行暂存通用值。
+    let header: Header = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+    if header.mode == "plan" {
+        let req: plan::Request = serde_json::from_str(&input).map_err(|e| e.to_string())?;
+        drop(input);
+        return build_pool(req.workers)?.install(|| req.write(io::BufWriter::new(io::stdout())));
+    }
+    let req: Request = serde_json::from_str(&input).map_err(|e| e.to_string())?;
     let stdout_lock = Mutex::new(io::BufWriter::new(io::stdout()));
 
-    let res: Result<(), String> = match req {
+    match req {
         Request::Z0 {
             mc_world_root,
             map_data_root,
@@ -110,21 +121,24 @@ fn main() {
             tiles,
         } => {
             let dim_slug = slugify_dimension(&dimension_key);
-            let is_nether = dimension_key.trim().to_ascii_lowercase().ends_with("the_nether");
+            let is_nether = dimension_key
+                .trim()
+                .to_ascii_lowercase()
+                .ends_with("the_nether");
             let region_dir = resolve_region_dir(&mc_world_root, &dimension_key);
             let colors = ColorLookup::load(&map_data_root);
 
             // 1. 收集本批涉及的唯一 .mca 区域，并行读盘一次（每个 .mca 仅读一次）
-            let mut unique_regions: Vec<(i32, i32)> = tiles
-                .iter()
-                .map(|t| (t.tx >> 1, t.ty >> 1))
-                .collect();
+            let mut unique_regions: Vec<(i32, i32)> =
+                tiles.iter().map(|t| (t.tx >> 1, t.ty >> 1)).collect();
             unique_regions.sort_unstable();
             unique_regions.dedup();
 
-            let pool = build_pool(workers);
+            let pool = build_pool(workers)?;
             pool.install(|| {
-                let regions: HashMap<(i32, i32), RegionData> = if let Some(dir) = region_dir.as_deref() {
+                let regions: HashMap<(i32, i32), RegionData> = if let Some(dir) =
+                    region_dir.as_deref()
+                {
                     unique_regions
                         .into_par_iter()
                         .filter_map(|(rx, rz)| RegionData::load(dir, rx, rz).map(|r| ((rx, rz), r)))
@@ -134,9 +148,9 @@ fn main() {
                 };
 
                 // 2. 瓦片级并行渲染：即使少量 .mca 也能打满全部 rayon 线程，每线程复用 TileScratch 零重复分配
-                tiles.into_par_iter().try_for_each_init(
-                    TileScratch::new,
-                    |scratch, task| {
+                tiles
+                    .into_par_iter()
+                    .try_for_each_init(TileScratch::new, |scratch, task| {
                         let region = regions.get(&(task.tx >> 1, task.ty >> 1));
                         let rendered = render_and_write_z0_tile(
                             region,
@@ -165,8 +179,7 @@ fn main() {
                         writeln!(out, "{}", encoded).map_err(|e| format!("stdout write: {}", e))?;
                         out.flush().map_err(|e| format!("stdout flush: {}", e))?;
                         Ok(())
-                    },
-                )
+                    })
             })
         }
         Request::Parent {
@@ -177,7 +190,7 @@ fn main() {
             tiles,
         } => {
             let dim_slug = slugify_dimension(&dimension_key);
-            let pool = build_pool(workers);
+            let pool = build_pool(workers)?;
             pool.install(|| {
                 tiles.into_par_iter().try_for_each(|task| {
                     if let Some(cas) = render_and_write_parent_tile(
@@ -206,10 +219,27 @@ fn main() {
                 })
             })
         }
-    };
+    }
+}
 
-    if let Err(e) = res {
-        eprintln!("render error: {}", e);
+fn main() {
+    let mut input = String::new();
+    if let Err(e) = io::stdin().read_to_string(&mut input) {
+        eprintln!("无法读取渲染请求: {e}");
+        std::process::exit(2);
+    }
+    if let Err(e) = run(input) {
+        eprintln!("渲染失败: {e}");
         std::process::exit(1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn respects_available_cores_and_pool_limit() {
+    assert_eq!(worker_count(8, 3), 3);
+    assert_eq!(worker_count(0, 48), 48);
+    assert_eq!(worker_count(24, 48), 24);
+    assert_eq!(worker_count(128, 256), 64);
+    assert_eq!(worker_count(0, 0), 1);
 }

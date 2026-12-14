@@ -79,8 +79,11 @@ class Settings(BaseSettings):
     worldmap_version_retention_count: int = 20
     worldmap_version_retention_days: int = 30
     worldmap_gc_interval_hours: int = 24
-    # 多进程渲染 worker 上限：0 = 自动取 min(4, max(1, cpu_count // 2))，显式正整数夹在 [1, 8]
+    # Rust 使用最多 64 条线程，Python 最多 8 个进程，均受渲染 CPU 预算限制
     worldmap_render_workers: int = 0
+    worldmap_api_reserved_cpus: int = Field(default=2, ge=2)
+    # Linux CPU 列表，游戏服所在物理核的所有 SMT 线程都排除
+    worldmap_cpu_exclude: str = ""
     # 渲染引擎默认策略：auto（优先 Rust 二进制，缺失自动回退 Python）/ rust / python
     worldmap_render_engine: str = "auto"
     # 可选：显式指定 pch-anvil-render 二进制绝对路径；空串 = 自动探测 PATH 与开发构建目录

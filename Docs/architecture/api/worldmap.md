@@ -11,7 +11,7 @@
 |---|---|
 | **坐标体系** | 直接使用 Minecraft 原生 `(dimension_key, cx, cz)` 区块坐标；固定瓦片网格 `tx = cx >> 4, ty = cz >> 4`（每张 `z0` 瓦片 = 256×256 px = 16×16 区块） |
 | **数据库与磁盘分工** | **PostgreSQL (`worldmap`) 只存轻量元数据与磁盘路径索引**；实际 256×256 PNG 瓦片按内容寻址（CAS）落盘到独立卷 `MAP_DATA_ROOT/tiles/{dim_slug}/z{z}/{tx}_{ty}/{hash16}.png`（绝不塞 PG `BYTEA`，也不混入 `ARCHIVE_ROOT`） |
-| **服务器存档渲染** | 配置 `MC_WORLD_ROOT` 后，由纯同步 Anvil `.mca` 解析器（经 `asyncio.to_thread` + 信号量，RS-7）按 `.mca` 文件 `mtime` 预筛 + 惰性 section 解包 + NumPy 向量化位解包仅提取已点亮区块的 **2D 表面层**（顶层方块色 + 水深混合 + 坡度阴影），未点亮区块保持透明战争迷雾；同步生成 `z-1 .. z-4` 四叉树缩略金字塔 |
+| **服务器存档渲染** | 配置 `MC_WORLD_ROOT` 后，后台工作进程通过 Rust 或 Python 引擎提取已点亮区块的 **2D 表面层**（顶层方块色 + 水深混合 + 坡度阴影），未点亮区块保持透明战争迷雾；同步生成 `z-1 .. z-4` 四叉树缩略金字塔 |
 | **固定时间最新覆盖** | `WorldMapScheduler` 按 `worldmap.refresh_interval_seconds`（默认 300s，可运行时调整）周期扫描脏区块与 `.mca` 更新时间戳，按最新时间覆盖重绘瓦片；上报时间戳钳位至 `now + 60s` 防时钟漂移 |
 | **版本管理、逆向 Diff 与自动清理** | `HEAD` 与关键帧（每 10 版，如 `v1/v11/v21...`）保存完整 PNG；其余旧版本在启用 `enable_pixel_delta` 时压缩为按位无损 **RGBA XOR 逆向 Diff PNG**（`d_{hash16}.png`，小改动节省 70–95% 磁盘占用），历史预览 `?version=N` 与回滚透明无损还原；二阶段引用计数 Auto-GC 按 `version_retention_count` / `version_retention_days` 自动清理过期版本与零引用文件，绝不删当前生效版本 |
 | **网络带宽压缩** | 后端全链路启用 `GZipMiddleware`（JSON 元数据体积降 ~80%）；瓦片读取端点支持 `Accept: image/webp` / `?format=webp` 无损 WebP 内容协商（相比 PNG 带宽再降 ~65%，客户端模组按 `Accept: image/png` 仍取 PNG）及 `ETag` / `304 Not Modified` |
@@ -19,6 +19,18 @@
 | **身份主锚（R-5）** | 所有区块贡献者与标点归属锚定 `users.web_accounts.id`（离线改名不丢归属） |
 
 ---
+
+### 渲染进程和多核配置
+
+手动、定时和同步等待的渲染请求均由 FastAPI 启动一个短期工作进程。API 只负责调度、互斥和接收进度。工作进程使用自己的后端数据库会话。Rust 通过标准输入接收区块快照，按瓦片并行分组、确定贡献者、排序并生成逐区块版本清单。数据库连接和密钥无需传给 Rust。
+
+默认 `WORLDMAP_RENDER_ENGINE=auto`、`WORLDMAP_RENDER_WORKERS=0`。引擎优先级也可在管理设置里修改。安装或升级时同时构建后端与 `pch-anvil-render`，旧二进制不支持 `plan`。没有二进制或自动模式识别到旧协议时使用 Python 进程池。Rust 的并行度受渲染可用 CPU、容器配额和 64 线程上限共同约束。Python 自动最多 4 进程，显式设置最多 8 进程。单核退回低优先级单线程。非 Linux 只控制并行度和进程优先级。
+
+Linux 上 `WORLDMAP_CPU_EXCLUDE` 可指定游戏服保留的 CPU，例如 `0-3`。同物理核的 SMT 线程也一并排除。`WORLDMAP_API_RESERVED_CPUS` 默认 2，优先保留完整物理核。API 与工作进程分别绑定，子进程继承工作进程的掩码。可用物理核不足时优先保证两组各有一核。外部 Java、MCDR 和其他容器需单独配置亲和力。
+
+对于单线程每核、48 个在线 CPU 的机器，可给 Java 分配 `0-3`，后端容器允许 `4-47`，配置排除 `0-3` 并预留 4 个 API 核。此时 API 使用 `4-7`，渲染与 MCDR、备份等批处理共用 `8-47`。该示例依赖主机拓扑，不能直接用于开启 SMT 的机器。
+
+发现存档时每 8192 条记录分段提交。底层瓦片默认每 32 张提交，提交时以区块 ID、维度和快照版本精确匹配，已被新上报更新的区块留到下一次。若任务在高层瓦片汇总前中断，下次运行会补建缺失或过期的父级。
 
 ## 2. 端点一览
 
@@ -66,7 +78,7 @@
 |---|---|---|
 | `GET /v1/map/settings` | `get_current_viewer` | 查看 `worldmap.*` 定时覆盖/清理设置、存储统计（全图/Diff 数与占用字节）及最近 10 次 `render_runs` 记录 |
 | `PATCH /v1/map/settings` | `require_role("admin")` | 运行时修改刷新周期、同步开关、`enable_pixel_delta`、`version_retention_count`、`version_retention_days`、`gc_interval_hours` |
-| `POST /v1/map/admin/render-now` | `require_role("admin")` | 立即执行一次服务器 `.mca` 渲染与覆盖（支持 `dimension_key`、`force`、`discover_from_world`） |
+| `POST /v1/map/admin/render-now` | `require_role("admin")` | 立即执行一次服务器 `.mca` 渲染与覆盖（支持 `dimension_key`、`force`、`discover_from_world`）。`background=true` 时立即返回运行状态，已有任务时返回 409 |
 | `POST /v1/map/admin/gc-now` | `require_role("admin")` | 立即按保留策略执行二阶段引用计数清理（裁剪过期版本行、删除零引用旧文件与残留 `.tmp/`），返回释放统计 |
 
 ---
