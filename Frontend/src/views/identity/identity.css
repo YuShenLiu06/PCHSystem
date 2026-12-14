@@ -1,0 +1,33 @@
+.pch-identity__lead {
+  overflow-wrap: anywhere;
+  margin-bottom: 16px;
+}
+
+.pch-identity__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.pch-identity__actions .el-button + .el-button {
+  margin-left: 0;
+}
+
+.pch-identity__help {
+  margin: 16px 0 0;
+  padding: 12px 12px 12px 32px;
+  background: var(--pch-bg-raised);
+  border-radius: var(--pch-radius-md);
+}
+
+.pch-identity__help li + li {
+  margin-top: 8px;
+}
+
+@media (max-width: 600px) {
+  .pch-identity .el-button,
+  .pch-identity .el-input__wrapper {
+    min-height: 40px;
+  }
+}

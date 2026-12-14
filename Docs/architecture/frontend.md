@@ -89,6 +89,8 @@ sequenceDiagram
 
 ### 3.2 绑定确认（双向流程）
 
+[登录页展开注册说明](images/login-help.png)时保留已填内容和登录后的目标页。绑定列表显示玩家名和当前身份，展开后可以复制 UUID。模组授权页会在手动生成前说明旧码失效。
+
 ```mermaid
 sequenceDiagram
     participant P as 玩家
