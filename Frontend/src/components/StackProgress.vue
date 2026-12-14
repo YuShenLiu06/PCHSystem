@@ -18,14 +18,25 @@ const pct = computed(() => {
 
 const isOver = computed(() => props.need > 0 && props.delivered > props.need)
 const tickPct = computed(() => stackTickPercent(props.need))
-const label = computed(() => `${Math.round(pct.value)}%`)
+const percent = computed(() => props.delivered < props.need
+  ? Math.min(99, Math.round(pct.value))
+  : 100)
+const label = computed(() => {
+  if (props.need <= 0) return `已交 ${props.delivered} 个，未设目标`
+  if (isOver.value) return `超出 ${props.delivered - props.need} 个`
+  if (props.delivered < props.need && pct.value >= 99) return `还差 ${props.need - props.delivered} 个`
+  return `${percent.value}%`
+})
 </script>
 
 <template>
+  <span v-if="props.need <= 0" class="pch-progress__label">{{ label }}</span>
   <div
+    v-else
     class="pch-progress"
     role="progressbar"
-    :aria-valuenow="Math.round(pct)"
+    :aria-valuenow="percent"
+    :aria-valuetext="label"
     aria-valuemin="0"
     aria-valuemax="100"
     :aria-label="`交付进度 ${label}`"
@@ -34,7 +45,7 @@ const label = computed(() => `${Math.round(pct.value)}%`)
       <div
         class="pch-progress__fill"
         :class="{ 'pch-progress__fill--over': isOver }"
-        :style="{ width: `${pct}%` }"
+        :style="{ transform: `scaleX(${pct / 100})` }"
       />
       <div
         v-if="tickPct !== null"

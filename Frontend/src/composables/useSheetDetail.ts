@@ -1,6 +1,6 @@
 // TODO: 行逻辑增长后拆 useSheetRows（评审 finding 7：单 composable ~550 行可接受，不预先拆）
 
-import { computed, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   getSheet,
@@ -18,12 +18,14 @@ import {
   revokeSheetManager,
   searchPlayers,
   type SheetDetail,
+  type SheetManagerEntry,
   type RowDetail,
   type PlayerBrief,
 } from '../api/sheets'
 import { useAuthStore } from '../stores/auth'
 import { useSheetStore } from '../stores/sheet'
 import { usePolling } from './usePolling'
+import { confirmAction } from './useConfirm'
 import {
   MODE_LOCK,
   type NewSubRowDraft,
@@ -60,11 +62,12 @@ export interface UseSheetDetailHandle {
   editingRowId: Ref<number | null>
   titleEditing: Ref<boolean>
   titleDraft: Ref<string>
-  subRowPopoverVisible: Ref<Record<number, boolean>>
+  subRowParentId: Ref<number | null>
   // 派生
   canEdit: ComputedRef<boolean>
   canManage: ComputedRef<boolean>
   isManager: ComputedRef<boolean>
+  isSelfManager: (manager: SheetManagerEntry) => boolean
   isReadOnly: ComputedRef<boolean>
   treeRows: ComputedRef<TreeNode[]>
   // 行/身份判定（依赖 sheet/auth）
@@ -75,6 +78,7 @@ export interface UseSheetDetailHandle {
   isRowFrozen: (row: RowDetail) => boolean
   // sheet 局部错误助手（shell 的 onDeleteSheet 复用，仍在 sheet feature 内——非跨 feature 泄漏）
   sheetErrorMessage: (e: unknown) => string
+  captureAction: (scope?: () => unknown) => () => boolean
   // handlers
   onAdvance: (to: 'constructing' | 'archived') => Promise<void>
   onSaveTitle: () => Promise<void>
@@ -92,7 +96,7 @@ export interface UseSheetDetailHandle {
   onAdjustProgress: (row: RowDetail) => Promise<void>
   onRelease: (row: RowDetail) => Promise<void>
   onReject: (row: RowDetail) => Promise<void>
-  onSubRowPopoverShow: (parentRow: RowDetail) => void
+  onStartSubRow: (parentRow: RowDetail) => void
   // 协管员（manager，迁移 0014，account 锚定）
   managerInputName: Ref<string>
   managerPickedUuid: Ref<string>
@@ -120,6 +124,46 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   const loading = ref(false)
   const errorMsg = ref('')
 
+  let session = 0
+  onBeforeUnmount(() => { session += 1 })
+
+  function captureAction(scope?: () => unknown): () => boolean {
+    const initial = session
+    const snapshot = () => {
+      const current = sheet.value
+      if (!current || current.id !== sheetId.value || session !== initial) return null
+      return JSON.stringify([current.id, current.title, current.status, scope?.()])
+    }
+    const expected = snapshot()
+    return () => {
+      if (expected !== null && snapshot() === expected) return true
+      ElMessage.warning('项目或操作对象已变化，请重新核对')
+      return false
+    }
+  }
+
+  function affectedChildren(row: RowDetail, operation: 'delete' | 'release') {
+    return sheet.value?.rows.filter(child =>
+      child.parent_row_id === row.id && (operation === 'delete' || (
+        child.mode === MODE_LOCK && child.claimant_uuid === row.claimant_uuid &&
+        (child.status === 'claimed' || child.status === 'done')
+      )),
+    ) ?? []
+  }
+
+  function captureMaterial(row: RowDetail, operation?: 'delete' | 'release') {
+    return captureAction(() => {
+      const target = sheet.value?.rows.find(item => item.id === row.id)
+      if (!target) return null
+      const children = operation ? affectedChildren(target, operation) : []
+      return [target, ...children.sort((a, b) => a.id - b.id)].map(item => [
+        item.id, item.parent_row_id, item.item_name, item.mode, item.status,
+        item.claimant_uuid, item.delivered_qty, item.need_qty,
+        operation === 'delete' ? item.contributors : undefined,
+      ])
+    })
+  }
+
   // 新增行表单（mode 默认 lock=0）；registry_id 可空——填了才支持游戏内一键提交匹配
   const newRow = ref({ item_name: '', registry_id: '', need_qty: 0, mode: MODE_LOCK, sort_order: 0 })
 
@@ -137,9 +181,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   const titleEditing = ref(false)
   const titleDraft = ref('')
 
-  // 添加子物品 popover 受控开关：onAddSubRow 成功后显式关闭
-  // （trigger=click + applyRefreshedSheet 身份保留合并后，无全表重渲染副作用来附带关闭 popover）
-  const subRowPopoverVisible = ref<Record<number, boolean>>({})
+  const subRowParentId = ref<number | null>(null)
 
   // 拥有者或全局 admin/owner 角色——tier A 高危写（改名/删表/归档/授予撤销协管员）。
   // R-9：仅控可见性，真实拒绝在后端 403。
@@ -154,14 +196,11 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   // 当前查看者是否为本表协管员（account 级判定，DRY 单一入口）：
   // managers[].member_uuids 与 viewer_uuids 任一交集即视为 manager（同账号下任一 UUID 继承）。
   // viewer_uuids 由后端按 viewer 的 account 解析返回，已是权威集（= auth store 绑定 UUIDs + 当前 UUID）。
-  const isManager = computed(() => {
-    if (!sheet.value) return false
-    const viewerUuids = sheet.value.viewer_uuids
-    if (viewerUuids.length === 0) return false
-    return (sheet.value.managers ?? []).some((m) =>
-      m.member_uuids.some((u) => viewerUuids.includes(u)),
-    )
-  })
+  function isSelfManager(manager: SheetManagerEntry): boolean {
+    return manager.member_uuids.some((u) => sheet.value?.viewer_uuids.includes(u))
+  }
+
+  const isManager = computed(() => sheet.value?.managers?.some(isSelfManager) ?? false)
 
   // tier B 常规写（增删改行/子物品/进度/解除/打回/进入施工）——owner、超管，或本表协管员（迁移 0014，account 锚定）。
   // 现 canEdit 语义升级为 tier B（原 tier A 语义移至 canManage）；现有 v-if="canEdit" 自动继承。
@@ -245,6 +284,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     errorMsg.value = ''
     try {
       const data = await fetchSheet(sheetId.value)
+      if (data.id !== sheetId.value) return
       sheet.value = data
       titleDraft.value = data.title
       // 初始化行草稿 + 顶层行预初始化「添加子物品」表单
@@ -274,6 +314,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   // 3) 清理已消失行（他端删除 / 本端级联）的残留草稿与子物品表单。
   // 写操作 handler 与轮询统一走本函数，避免 fetchSheet 全量替换绕过身份保留。
   function applyRefreshedSheet(refreshed: SheetDetail): void {
+    if (refreshed.id !== sheetId.value) return
     for (const r of refreshed.rows) {
       if (!rowDrafts.value[r.id]) {
         rowDrafts.value[r.id] = draftFromRow(r)
@@ -433,9 +474,20 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   }
 
   async function onDeleteRow(row: RowDetail): Promise<void> {
+    const stillCurrent = captureMaterial(row, 'delete')
+    const children = affectedChildren(row, 'delete')
+    const scope = children.length ? `及其 ${children.length} 项子物品` : ''
+    if (!(await confirmAction({
+      title: '删除材料',
+      message: `将删除「${row.item_name}」${scope}，同时删除这些材料的全部贡献记录。此操作不可恢复。`,
+      confirmText: '删除这项材料',
+      danger: true,
+    }))) return
+    if (!stillCurrent()) return
+    const id = sheetId.value
     try {
-      await deleteRow(sheetId.value, row.id)
-      if (sheet.value) {
+      await deleteRow(id, row.id)
+      if (sheet.value?.id === id) {
         // 乐观更新：后端 FK ON DELETE CASCADE 已删子行，本地同步滤掉本行 + 其直接子行
         // （单层模型下子行无更深子行），避免轮询窗口内残留子行对象。
         const removedIds = new Set<number>([row.id])
@@ -504,8 +556,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
       // 重置表单：跟随父行 mode（与初始填充 newSubRowDraft(r.mode) 一致，见 applyRefreshedSheet）
       const parentRow = sheet.value?.rows.find((r) => r.id === parentId)
       newSubRow.value[parentId] = newSubRowDraft(parentRow ? parentRow.mode : MODE_LOCK)
-      // 关闭 popover（成功后）：trigger=click 不会自动关，显式置 false
-      subRowPopoverVisible.value[parentId] = false
+      if (subRowParentId.value === parentId) subRowParentId.value = null
       ElMessage.success('已添加子物品')
     } catch (e: unknown) {
       ElMessage.error(sheetErrorMessage(e))
@@ -568,6 +619,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
 
   // progress 行：任意登录玩家上交材料（累加 delivered_qty，自动汇总到 contributors）
   async function onContribute(row: RowDetail): Promise<void> {
+    const stillCurrent = captureMaterial(row)
     try {
       const { value } = await ElMessageBox.prompt('请输入本次上交数量', '上交材料', {
         confirmButtonText: '上交',
@@ -579,6 +631,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
           return true
         },
       })
+      if (!stillCurrent()) return
       const qty = Number(value)
       await runRowAction(() => contributeRow(sheetId.value, row.id, qty), '已上交材料')
     } catch (e: unknown) {
@@ -590,6 +643,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
 
   // progress 行：拥有者直接调整进度（绝对值，可增可减；不动贡献者名单，保留上交历史）
   async function onAdjustProgress(row: RowDetail): Promise<void> {
+    const stillCurrent = captureMaterial(row)
     try {
       const { value } = await ElMessageBox.prompt('请输入新的已交付数量（绝对值）', '调整进度', {
         confirmButtonText: '保存',
@@ -602,6 +656,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
           return true
         },
       })
+      if (!stillCurrent()) return
       const deliveredQty = Number(value)
       await runRowAction(() => setRowProgress(sheetId.value, row.id, deliveredQty), '进度已调整')
     } catch (e: unknown) {
@@ -611,30 +666,45 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   }
 
   // 认领人自放 / 拥有者解除锁定（claimed|done→open）
-  function onRelease(row: RowDetail): Promise<void> {
+  async function onRelease(row: RowDetail): Promise<void> {
+    const stillCurrent = captureMaterial(row, 'release')
+    const children = affectedChildren(row, 'release')
+    const scope = children.length ? `及同一人认领的 ${children.length} 项锁定模式子物品` : ''
+    if ((row.delivered_qty > 0 || children.length) && !(await confirmAction({
+      title: '解除认领',
+      message: `「${row.item_name}」${scope}的已交数量将清零，移除认领人，其他玩家可重新认领。`,
+      confirmText: '解除认领',
+      danger: true,
+    }))) return
+    if (!stillCurrent()) return
     return runRowAction(() => releaseRow(sheetId.value, row.id), '已解除锁定')
   }
 
-  // 认领人/拥有者打回（done→claimed，delivered 归零，认领人保留重做）
-  // 合并了原认领人「取消备齐」——两者效果一致（done→claimed, delivered=0）
-  function onReject(row: RowDetail): Promise<void> {
+  async function onReject(row: RowDetail): Promise<void> {
+    const stillCurrent = captureMaterial(row)
+    if (!(await confirmAction({
+      title: '打回材料',
+      message: `「${row.item_name}」已交的 ${row.delivered_qty} 个将清零，保留原认领人。`,
+      confirmText: '打回材料',
+      danger: true,
+    }))) return
+    if (!stillCurrent()) return
     return runRowAction(() => rejectRow(sheetId.value, row.id), '已打回')
   }
 
-  // 阶段流转（owner/admin 触发）。to 省略时后端按状态机推进
   async function onAdvance(to: 'constructing' | 'archived'): Promise<void> {
+    const stillCurrent = captureAction()
     const isArchive = to === 'archived'
-    try {
-      if (isArchive) {
-        await ElMessageBox.confirm(
-          '将生成归档文档，项目转为只读（不可再编辑）。是否继续？',
-          '归档确认',
-          { type: 'warning', confirmButtonText: '归档', cancelButtonText: '取消' },
-        )
-      }
-    } catch {
-      return // 用户取消
-    }
+    const name = sheet.value?.title
+    if (!(await confirmAction({
+      title: isArchive ? '归档确认' : '将项目转为施工中',
+      message: isArchive
+        ? `将生成「${name}」的归档文档，项目转为只读，不可再编辑。`
+        : `「${name}」将进入施工阶段并通知其他参与者。项目无法退回收集阶段。`,
+      confirmText: isArchive ? '归档' : '转为施工中',
+      danger: true,
+    }))) return
+    if (!stillCurrent()) return
     try {
       const updated = await advanceSheet(sheetId.value, to)
       applyRefreshedSheet(updated) // 整体替换，含新 status / archived_path / archived_at
@@ -645,8 +715,8 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     }
   }
 
-  // Popover 打开时展开父行
-  function onSubRowPopoverShow(parentRow: RowDetail): void {
+  function onStartSubRow(parentRow: RowDetail): void {
+    subRowParentId.value = parentRow.id
     sheetTableRef.value?.toggleRowExpansion(parentRow, true)
     // 初始化该父行的新增子物品表单
     if (!newSubRow.value[parentRow.id]) {
@@ -673,9 +743,26 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   }
 
   async function onRevokeManager(webAccountId: number): Promise<void> {
+    const findManager = () => sheet.value?.managers.find(m => m.web_account_id === webAccountId)
+    const manager = findManager()
+    if (!manager) return
+    const self = isSelfManager(manager)
+    if (!self && !canManage.value) return
+    const stillCurrent = captureAction(() => {
+      const current = findManager()
+      return current && [current.web_account_id, current.display_name, isSelfManager(current), canManage.value]
+    })
+    if (!(await confirmAction({
+      title: self ? '退出协管' : '撤销协管权限',
+      message: `${self ? '你' : manager.display_name}将不再担任「${sheet.value?.title}」的协管员。`,
+      confirmText: self ? '退出协管' : '撤销协管权限',
+      danger: true,
+    }))) return
+    if (!stillCurrent()) return
+    const id = sheetId.value
     try {
-      const managers = await revokeSheetManager(sheetId.value, webAccountId)
-      if (sheet.value) sheet.value = { ...sheet.value, managers }
+      const managers = await revokeSheetManager(id, webAccountId)
+      if (sheet.value?.id === id) sheet.value = { ...sheet.value, managers }
       ElMessage.success('已移除协管员')
     } catch (e: unknown) {
       ElMessage.error(sheetErrorMessage(e))
@@ -685,6 +772,13 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   onMounted(load)
   // RouterView 无 :key，param-only 变更不重挂载组件；watch 守卫未来跨表导航（当前无此入口，潜伏 gap）
   watch(sheetId, () => {
+    session += 1
+    sheet.value = null
+    editingRowId.value = null
+    titleEditing.value = false
+    subRowParentId.value = null
+    managerInputName.value = ''
+    managerPickedUuid.value = ''
     void load()
   }, { immediate: false })
   usePolling(silentRefresh, { intervalMs: DETAIL_INTERVAL_MS })
@@ -699,10 +793,11 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     editingRowId,
     titleEditing,
     titleDraft,
-    subRowPopoverVisible,
+    subRowParentId,
     canEdit,
     canManage,
     isManager,
+    isSelfManager,
     isReadOnly,
     treeRows,
     isClaimant,
@@ -710,6 +805,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     canReleaseRow,
     isRowFrozen,
     sheetErrorMessage,
+    captureAction,
     onAdvance,
     onSaveTitle,
     onAddRow,
@@ -726,7 +822,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     onAdjustProgress,
     onRelease,
     onReject,
-    onSubRowPopoverShow,
+    onStartSubRow,
     managerInputName,
     managerPickedUuid,
     searchPlayers,

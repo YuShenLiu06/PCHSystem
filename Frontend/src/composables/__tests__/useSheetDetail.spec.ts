@@ -13,9 +13,10 @@ const elMessage = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),
 }))
+const confirm = vi.hoisted(() => vi.fn())
 vi.mock('element-plus', () => ({
   ElMessage: elMessage,
-  ElMessageBox: { prompt: vi.fn(), confirm: vi.fn() },
+  ElMessageBox: { prompt: vi.fn(), confirm },
 }))
 
 // api/sheets mock：全部函数为 spy；getSheet/grant/revoke 按用例覆写返回值。
@@ -40,7 +41,7 @@ vi.mock('../../api/sheets', () => ({
 import { useAuthStore } from '../../stores/auth'
 import { useSheetDetail, type UseSheetDetailHandle } from '../useSheetDetail'
 import * as sheetsApi from '../../api/sheets'
-import type { SheetDetail, SheetManagerEntry } from '../../api/sheets'
+import type { RowDetail, SheetDetail, SheetManagerEntry } from '../../api/sheets'
 
 const api = sheetsApi as unknown as Record<string, ReturnType<typeof vi.fn>>
 
@@ -65,6 +66,7 @@ function makeSheet(over: Partial<SheetDetail> = {}): SheetDetail {
 interface MountOpts {
   /** 当前玩家 uuid（auth.player.uuid） */
   uuid?: string
+  sheetId?: Ref<number>
   /** 当前玩家全局角色（user/admin/owner） */
   role?: string
   /** 项目拥有者 uuid */
@@ -89,7 +91,7 @@ function mountDetail(opts: MountOpts = {}): UseSheetDetailHandle {
     }),
   )
   let handle!: UseSheetDetailHandle
-  const sheetId: Ref<number> = ref(1)
+  const sheetId = opts.sheetId ?? ref(1)
   const sheetTableRef = ref(null)
   const wrapper = mount(
     defineComponent({
@@ -105,6 +107,7 @@ function mountDetail(opts: MountOpts = {}): UseSheetDetailHandle {
 }
 
 beforeEach(() => {
+  vi.clearAllMocks()
   setActivePinia(createPinia())
   elMessage.warning.mockClear()
   elMessage.success.mockClear()
@@ -256,5 +259,144 @@ describe('useSheetDetail · 协管员权限与授权', () => {
       expect(handle.sheet.value?.managers).toEqual([])
       expect(elMessage.success).toHaveBeenCalledWith('已移除协管员')
     })
+  })
+})
+
+describe('项目变更确认', () => {
+  const row: RowDetail = {
+    id: 1, item_name: '石砖', registry_id: 'minecraft:stone_bricks', mode: 0,
+    status: 'done', claimant_uuid: 'me', claimant_name: 'Alex', contributors: [],
+    need_qty: 64, delivered_qty: 64, parent_row_id: null, qty_per_unit: null,
+    sort_order: 0, updated_at: '',
+  }
+
+  it('删除父项列明子项和贡献记录，取消不发请求，确认后才删除', async () => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    handle.sheet.value!.rows = [row, { ...row, id: 2, parent_row_id: 1 }]
+    confirm.mockRejectedValueOnce('cancel')
+    await handle.onDeleteRow(row)
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringMatching(/石砖.*1 项子物品.*贡献记录/), '删除材料',
+      expect.objectContaining({ confirmButtonText: '删除这项材料' }),
+    )
+    expect(api.deleteRow).not.toHaveBeenCalled()
+    expect(handle.sheet.value!.rows).toHaveLength(2)
+    confirm.mockResolvedValueOnce('confirm')
+    await handle.onDeleteRow(row)
+    expect(api.deleteRow).toHaveBeenCalledWith(1, 1)
+    expect(handle.sheet.value!.rows).toHaveLength(0)
+  })
+
+  it('解除认领和打回都说明清零及认领人去留', async () => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    handle.sheet.value!.rows = [row, { ...row, id: 2, parent_row_id: 1 }, { ...row, id: 3, parent_row_id: 1, claimant_uuid: 'other' }]
+    confirm.mockRejectedValueOnce('cancel').mockRejectedValueOnce('cancel')
+    await handle.onRelease(row)
+    expect(confirm.mock.calls[0][0]).toMatch(/1 项.*子物品.*清零.*移除认领人/)
+    await handle.onReject(row)
+    expect(confirm.mock.calls[1][0]).toMatch(/清零.*保留原认领人/)
+    expect(api.releaseRow).not.toHaveBeenCalled()
+    expect(api.rejectRow).not.toHaveBeenCalled()
+  })
+
+  it('推进施工时告知通知范围和不可回退，取消后保留原阶段', async () => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    confirm.mockRejectedValueOnce('cancel')
+    await handle.onAdvance('constructing')
+    expect(confirm.mock.calls[0][0]).toMatch(/通知其他参与者.*无法退回/)
+    expect(api.advanceSheet).not.toHaveBeenCalled()
+    expect(handle.sheet.value!.status).toBe('collecting')
+  })
+
+  it('协管员仅能退出本人账号，不能撤销其他协管员', async () => {
+    const managers = [
+      { web_account_id: 1, member_uuids: ['alt'], display_name: '本人', granted_at: '' },
+      { web_account_id: 2, member_uuids: ['other'], display_name: '他人', granted_at: '' },
+    ]
+    const handle = mountDetail({ viewerUuids: ['me', 'alt'], managers })
+    await flushPromises()
+    expect(handle.isSelfManager(managers[0])).toBe(true)
+    expect(handle.isSelfManager(managers[1])).toBe(false)
+    await handle.onRevokeManager(2)
+    expect(api.revokeSheetManager).not.toHaveBeenCalled()
+    api.revokeSheetManager.mockResolvedValue([managers[1]])
+    await handle.onRevokeManager(1)
+    expect(api.revokeSheetManager).toHaveBeenCalledWith(1, 1)
+  })
+
+  function holdConfirmation() {
+    let accept!: () => void
+    confirm.mockReturnValueOnce(new Promise<void>(resolve => { accept = resolve }))
+    return accept
+  }
+
+  it('确认删除后若轮询发现新子项，不删除未经确认的材料', async () => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    handle.sheet.value!.rows = [row]
+    const accept = holdConfirmation()
+    const pending = handle.onDeleteRow(row)
+    handle.sheet.value!.rows = [row, { ...row, id: 2, parent_row_id: 1 }]
+    accept()
+    await pending
+    expect(api.deleteRow).not.toHaveBeenCalled()
+    expect(handle.sheet.value!.rows).toHaveLength(2)
+  })
+
+  it('确认推进期间导航到另一个项目，不提交原确认', async () => {
+    const sheetId = ref(1)
+    const handle = mountDetail({ role: 'admin', sheetId })
+    await flushPromises()
+    const accept = holdConfirmation()
+    const pending = handle.onAdvance('constructing')
+    api.getSheet.mockResolvedValue(makeSheet({ id: 2, title: '第二个项目' }))
+    sheetId.value = 2
+    await flushPromises()
+    expect(handle.sheet.value!.title).toBe('第二个项目')
+    accept()
+    await pending
+    expect(api.advanceSheet).not.toHaveBeenCalled()
+  })
+
+  it.each(['解除', '打回'])('确认%s期间其他玩家接手时，不修改新的认领', async operation => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    handle.sheet.value!.rows = [row]
+    const accept = holdConfirmation()
+    const pending = operation === '解除' ? handle.onRelease(row) : handle.onReject(row)
+    handle.sheet.value!.rows = [{ ...row, claimant_uuid: 'other', claimant_name: 'Bob' }]
+    accept()
+    await pending
+    expect(api.releaseRow).not.toHaveBeenCalled()
+    expect(api.rejectRow).not.toHaveBeenCalled()
+  })
+
+  it('确认期间协管员被撤销，不能重复撤销', async () => {
+    const managers = [{ web_account_id: 2, member_uuids: ['other'], display_name: 'Bob', granted_at: '' }]
+    const handle = mountDetail({ role: 'admin', managers })
+    await flushPromises()
+    const accept = holdConfirmation()
+    const pending = handle.onRevokeManager(2)
+    handle.sheet.value!.managers = []
+    accept()
+    await pending
+    expect(api.revokeSheetManager).not.toHaveBeenCalled()
+  })
+
+  it('仅更新时间变化或其他材料变化时允许原确认继续', async () => {
+    const handle = mountDetail({ role: 'admin' })
+    await flushPromises()
+    handle.sheet.value!.rows = [row]
+    const accept = holdConfirmation()
+    const pending = handle.onDeleteRow(row)
+    handle.sheet.value!.updated_at = 'later'
+    handle.sheet.value!.rows = [{ ...row, updated_at: 'later' }, { ...row, id: 5 }]
+    accept()
+    await pending
+    expect(api.deleteRow).toHaveBeenCalledWith(1, 1)
+    expect(handle.sheet.value!.rows.map(r => r.id)).toEqual([5])
   })
 })
