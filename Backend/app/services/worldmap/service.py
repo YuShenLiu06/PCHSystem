@@ -4,7 +4,7 @@
 1. ``run_render_cycle``：
    - 扫描待渲染的已点亮区块（含：新点亮、收到更新时间戳覆盖、或服务器 ``.mca`` 文件时间戳更新的已点亮区块）。
    - 若管理员显式指定 ``discover_from_world=True``，可从服务器 ``MC_WORLD_ROOT`` 发现已生成区块并点亮。
-   - 通过 ``asyncio.to_thread`` + ``asyncio.Semaphore`` 卸载纯 CPU 渲染（RS-7）。
+   - API 管理互斥与进度，独立工作进程执行扫描、规划、算图和写回。
    - 先 CAS 原子写盘（``MAP_DATA_ROOT``），再在 DB 行锁内切指针 + 追加 ``tile_versions``；
      commit 失败自动清理本次新建孤儿文件并回滚。
    - 自动级联重算 ``z-1 .. z-4`` 四叉树金字塔父瓦片。
@@ -22,6 +22,7 @@ import gc
 import logging
 import multiprocessing as mp
 import os
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
@@ -32,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.db import async_session_factory
-from app.models.worldmap import LitChunk, MapDimension, MapRenderRun, MapTile, MapTileVersion
+from app.models.worldmap import MapDimension, MapRenderRun, MapTile, MapTileVersion
 from app.repositories import worldmap_repo
 from app.schemas.worldmap import (
     ChunkReportItem,
@@ -41,6 +42,10 @@ from app.schemas.worldmap import (
     TileRollbackResponse,
     TileTriggerReason,
     WorldMapGcResponse,
+)
+from app.services.worldmap import render_worker
+from app.services.worldmap.tile_plan import (
+    RenderRow, TilePlan, from_epoch_us, plan_tiles_python, to_epoch_us,
 )
 from app.services.worldmap.anvil_renderer import (
     PYRAMID_MIN_Z,
@@ -55,14 +60,15 @@ from app.services.worldmap.anvil_renderer import (
 )
 from app.services.worldmap.mod_colors import default_resolver as mod_color_resolver
 from app.services.worldmap.rust_bridge import (
+    LegacyRenderer,
     find_rust_renderer_bin,
+    plan_tiles_rust,
     render_parent_batch_rust,
     render_z0_batch_rust,
 )
 from app.services.worldmap.storage import (
     MapDataNotConfigured,
     cleanup_stale_tmp_files,
-    cleanup_tile_file,
     delete_unreferenced_tile_files,
     read_tile_bytes,
     write_tile_cas,
@@ -85,11 +91,12 @@ _DEFAULT_RENDER_PARENT = render_parent_tile_png
 _DEFAULT_WRITE_TILE_CAS = write_tile_cas
 
 
-def _resolve_render_workers(configured: int) -> int:
-    """解析多进程渲染 worker 数：0=按半核自动封顶 4 进程，显式配置夹在 [1, 8]。"""
-    if configured > 0:
-        return min(8, max(1, configured))
-    return min(4, max(1, (os.cpu_count() or 2) // 2))
+def _native_pipeline() -> bool:
+    return (
+        render_z0_tile_png is _DEFAULT_RENDER_Z0
+        and render_parent_tile_png is _DEFAULT_RENDER_PARENT
+        and write_tile_cas is _DEFAULT_WRITE_TILE_CAS
+    )
 
 
 def _init_render_worker() -> None:
@@ -167,126 +174,68 @@ def _render_and_write_parent_worker(
     return (ptx, pty, rel_path, content_hash, created_new, len(parent_png))
 
 
-def _group_and_order_dirty_tiles(
-    lit_rows: list[
-        tuple[
-            int,
-            int,
-            int,
-            int,
-            int,
-            int,
-            datetime,
-            datetime,
-            Optional[datetime],
-            Optional[int],
-            Optional[int],
-            bool,
-        ]
-    ],
-    *,
-    force: bool,
-) -> tuple[dict[tuple[int, int], list[dict[str, object]]], list[tuple[int, int]]]:
-    """将全量 LitChunk 行按瓦片分组，并按 z-1 2×2 区域成组公平排序（纯同步，卸载到线程执行）。"""
-    chunks_by_tile: dict[tuple[int, int], list[dict[str, object]]] = {}
-    dirty_tiles: set[tuple[int, int]] = set()
-    for (
-        row_id,
-        cx,
-        cz,
-        tx,
-        ty,
-        revision,
-        first_lit_at,
-        last_contributed_at,
-        last_rendered_at,
-        first_contributor_account_id,
-        last_contributor_account_id,
-        dirty,
-    ) in lit_rows:
-        key = (tx, ty)
-        chunks_by_tile.setdefault(key, []).append(
-            {
-                "id": row_id,
-                "cx": cx,
-                "cz": cz,
-                "revision": revision,
-                "first_lit_at": first_lit_at,
-                "last_contributed_at": last_contributed_at,
-                "last_rendered_at": last_rendered_at,
-                "first_contributor_account_id": first_contributor_account_id,
-                "last_contributor_account_id": last_contributor_account_id,
-            }
-        )
-        if force or dirty or last_rendered_at is None:
-            dirty_tiles.add(key)
-
-    if not dirty_tiles:
-        return chunks_by_tile, []
-
-    tile_priority: dict[tuple[int, int], tuple[int, datetime, int, int]] = {}
-    group_priority: dict[tuple[int, int], tuple[int, datetime]] = {}
-    for tile_key in dirty_tiles:
-        items = chunks_by_tile[tile_key]
-        unrendered = [x for x in items if x["last_rendered_at"] is None]
-        if unrendered:
-            oldest_ts: datetime = min(
-                x["first_lit_at"] for x in unrendered  # type: ignore[misc]
-            )
-            prio = (0, oldest_ts, tile_key[0], tile_key[1])
-        else:
-            oldest_ts = min(
-                x["last_rendered_at"]
-                for x in items
-                if x["last_rendered_at"] is not None  # type: ignore[misc]
-            )
-            prio = (1, oldest_ts, tile_key[0], tile_key[1])
-        tile_priority[tile_key] = prio
-        gkey = (tile_key[0] >> 1, tile_key[1] >> 1)
-        g_prio = (prio[0], prio[1])
-        prev = group_priority.get(gkey)
-        if prev is None or g_prio < prev:
-            group_priority[gkey] = g_prio
-
-    ordered = sorted(
-        dirty_tiles,
-        key=lambda tk: (
-            group_priority[(tk[0] >> 1, tk[1] >> 1)],
-            tk[0] >> 1,
-            tk[1] >> 1,
-            tile_priority[tk],
-        ),
-    )
-    return chunks_by_tile, ordered
-
-
 def _now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _check_fresh_mca_timestamps(
-    mc_world_root: str,
-    dimension_key: str,
-    chunks: list[tuple[int, int, Optional[datetime]]],
+def _mark_changed_mca(
+    world_root: str, dim_key: str, rows: list[RenderRow]
 ) -> list[tuple[int, int, datetime]]:
-    """纯同步批量检查：按 .mca 文件 mtime 预筛 + 分组读头，找出晚于 ``last_rendered_at`` 的已点亮区块。"""
-    region_dir = resolve_region_dir(mc_world_root, dimension_key)
-    if region_dir is None or not chunks:
+    """对已渲染且干净的区块核对文件头，就地更新规划快照，并返回有版本保护的写入条件。"""
+    region_dir = resolve_region_dir(world_root, dim_key)
+    if region_dir is None:
         return []
-    rendered_map = {(cx, cz): last_rendered_at for cx, cz, last_rendered_at in chunks}
-    ts_map = read_mca_chunk_timestamps_batch(
-        region_dir,
-        [(cx, cz) for cx, cz, _ in chunks],
-        min_rendered_by_coord=rendered_map,
+    rendered = {
+        (row[1], row[2]): from_epoch_us(row[6])
+        for row in rows if not row[9] and row[6] is not None
+    }
+    timestamps = read_mca_chunk_timestamps_batch(
+        region_dir, rendered, min_rendered_by_coord=rendered
     )
-    stale: list[tuple[int, int, datetime]] = []
-    for cx, cz, last_rendered_at in chunks:
-        mca_ts = ts_map.get((cx, cz))
-        if mca_ts is None:
-            continue
-        if last_rendered_at is None or mca_ts > last_rendered_at:
-            stale.append((cx, cz, mca_ts))
-    return stale
+    if not timestamps:
+        return []
+    changes = []
+    for index, row in enumerate(rows):
+        key = row[1], row[2]
+        ts = timestamps.get(key)
+        if ts is not None and ts > rendered[key]:
+            changes.append((row[0], row[3], ts))
+            rows[index] = (*row[:5], max(row[5], to_epoch_us(ts)), *row[6:9], True)
+    return changes
+
+
+async def _plan_dimension(
+    session: AsyncSession, dim_id: int, dim_key: str, world_root: str,
+    *, discover: bool, account_id: int | None, force: bool,
+    rust_bin: str | None, workers: int,
+) -> list[TilePlan]:
+    """发现与时间戳变更分段提交。读取完标量快照即关闭事务，规划和算图期间不持锁。"""
+    page_size = 8192
+    if discover and world_root:
+        found = await asyncio.to_thread(list_available_world_chunks, world_root, dim_key)
+        for start in range(0, len(found), page_size):
+            items = [
+                ChunkReportItem(cx=cx, cz=cz, observed_at=ts)
+                for cx, cz, ts in found[start:start + page_size]
+            ]
+            await worldmap_repo.report_lit_chunks(session, dim_key, account_id, items)
+            await session.commit()
+        del found
+
+    rows = await worldmap_repo.load_render_rows(session, dim_id)
+    await session.commit()
+    if not rows:
+        return []
+    if world_root:
+        changes = await asyncio.to_thread(_mark_changed_mca, world_root, dim_key, rows)
+        for start in range(0, len(changes), page_size):
+            await worldmap_repo.mark_stale_chunks(session, dim_id, changes[start:start + page_size])
+            await session.commit()
+        del changes
+
+    if rust_bin is not None:
+        return await plan_tiles_rust(rust_bin, rows=rows, force=force, workers=workers)
+    return await asyncio.to_thread(plan_tiles_python, rows, force=force)
 
 
 async def _maybe_compact_previous_version(
@@ -379,6 +328,7 @@ async def _cleanup_unreferenced_candidates(
     if not candidates:
         return 0, 0
     unreferenced = await worldmap_repo.find_unreferenced_file_paths(session, candidates)
+    await session.commit()  # 文件操作和下一批算图不占用读事务
     if not unreferenced:
         return 0, 0
     return await asyncio.to_thread(
@@ -387,6 +337,17 @@ async def _cleanup_unreferenced_candidates(
         unreferenced,
         grace_seconds=grace_seconds,
     )
+
+
+async def _cleanup_failed_batch(
+    session: AsyncSession, root: str, files: list[str]
+) -> None:
+    # 提交响应丢失时，数据库可能已提交。只有引用检查成功后才允许清理文件。
+    try:
+        await _cleanup_unreferenced_candidates(session, root, set(files))
+    except Exception:
+        logger.exception("无法确认孤立瓦片，保留文件")
+        await session.rollback()
 
 
 async def load_tile_png(
@@ -628,6 +589,10 @@ def get_render_progress() -> RenderProgressResponse:
     return _RENDER_PROGRESS.model_copy()
 
 
+class RenderBusy(Exception):
+    """已有任务在运行，不把它误报成刚提交的新任务。"""
+
+
 def start_background_render(
     *,
     triggered_by_account_id: Optional[int] = None,
@@ -643,29 +608,30 @@ def start_background_render(
         raise MapDataNotConfigured("map_data_root is not configured")
 
     now = _now_utc()
-    if _BACKGROUND_RENDER_TASK is None or _BACKGROUND_RENDER_TASK.done():
-        _RENDER_PROGRESS = RenderProgressResponse(
-            running=True,
-            phase="scanning",
-            current_dimension=dimension_key,
-            started_at=now,
-        )
+    if _RENDER_PROGRESS.running or (_BACKGROUND_RENDER_TASK and not _BACKGROUND_RENDER_TASK.done()):
+        raise RenderBusy("已有地图渲染任务正在运行，请等待当前任务完成")
+    _RENDER_PROGRESS = RenderProgressResponse(
+        running=True,
+        phase="scanning",
+        current_dimension=dimension_key,
+        started_at=now,
+    )
 
-        async def _runner() -> None:
-            try:
-                async with async_session_factory() as bg_session:
-                    await run_render_cycle(
-                        bg_session,
-                        trigger_reason="manual",
-                        triggered_by_account_id=triggered_by_account_id,
-                        dimension_key=dimension_key,
-                        force=force,
-                        discover_from_world=discover_from_world,
-                    )
-            except Exception as exc:
-                logger.warning("background worldmap render failed: %s", exc)
+    async def _runner() -> None:
+        try:
+            async with async_session_factory() as bg_session:
+                await run_render_cycle(
+                    bg_session,
+                    trigger_reason="manual",
+                    triggered_by_account_id=triggered_by_account_id,
+                    dimension_key=dimension_key,
+                    force=force,
+                    discover_from_world=discover_from_world,
+                )
+        except Exception as exc:
+            logger.warning("background worldmap render failed: %s", exc)
 
-        _BACKGROUND_RENDER_TASK = asyncio.create_task(_runner(), name="worldmap-manual-render")
+    _BACKGROUND_RENDER_TASK = asyncio.create_task(_runner(), name="worldmap-manual-render")
 
     return RenderRunBrief(
         id=0,
@@ -687,6 +653,57 @@ async def run_render_cycle(
     dimension_key: Optional[str] = None,
     force: bool = False,
     discover_from_world: bool = False,
+    batch_size: int = RENDER_BATCH_SIZE,
+) -> RenderRunBrief:
+    """API 只在本进程中调度。手动、同步等待、定时任务和 GC 共用同一个互斥锁。"""
+    global _RENDER_PROGRESS
+    if not get_settings().map_data_root.strip():
+        raise MapDataNotConfigured("map_data_root is not configured")
+    kwargs = dict(
+        trigger_reason=trigger_reason, triggered_by_account_id=triggered_by_account_id,
+        dimension_key=dimension_key, force=force, discover_from_world=discover_from_world,
+        batch_size=batch_size,
+    )
+    if not _native_pipeline():
+        # 仅用于注入测试渲染器。独立解释器无法继承这些进程内替身。
+        return await _run_render_cycle_local(session, **kwargs)
+
+    def receive(progress: RenderProgressResponse) -> None:
+        global _RENDER_PROGRESS
+        _RENDER_PROGRESS = progress
+
+    async with _CYCLE_LOCK:
+        _RENDER_PROGRESS = RenderProgressResponse(
+            running=True, phase="scanning", current_dimension=dimension_key, started_at=_now_utc()
+        )
+        try:
+            return await render_worker.run_in_worker(on_progress=receive, **kwargs)
+        except (Exception, asyncio.CancelledError) as exc:
+            if _RENDER_PROGRESS.phase != "failed":
+                _RENDER_PROGRESS.running = False
+                _RENDER_PROGRESS.phase = "failed"
+                _RENDER_PROGRESS.finished_at = _now_utc()
+                _RENDER_PROGRESS.error_message = str(exc)[:500] or "渲染已取消"
+            raise
+
+
+async def stop_background_render() -> None:
+    """服务退出时主动回收本次手动任务及其子进程组。"""
+    task = _BACKGROUND_RENDER_TASK
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _run_render_cycle_local(
+    session: AsyncSession,
+    *,
+    trigger_reason: Literal["scheduled", "manual"] = "scheduled",
+    triggered_by_account_id: Optional[int] = None,
+    dimension_key: Optional[str] = None,
+    force: bool = False,
+    discover_from_world: bool = False,
+    on_run_started: Callable[[int], None] | None = None,
     batch_size: int = RENDER_BATCH_SIZE,
 ) -> RenderRunBrief:
     """执行一次全服地图渲染与按最新时间覆盖周期（公平排队 + 分批提交防锁死与热点饥饿）。"""
@@ -713,6 +730,9 @@ async def run_render_cycle(
         session.add(run_row)
         await session.flush()
         run_row_id = run_row.id
+        if on_run_started is not None:
+            on_run_started(run_row_id)
+        await session.commit()
 
         batch_created_files: list[str] = []
         total_chunks_processed = 0
@@ -727,107 +747,40 @@ async def run_render_cycle(
                 else await worldmap_repo.ensure_default_dimensions(session)
             )
             dim_refs = [(d.id, d.dimension_key) for d in dims]
-
+            await session.commit()
+            rust_bin = None
+            if _native_pipeline() and map_settings.render_engine in ("auto", "rust"):
+                rust_bin = find_rust_renderer_bin(settings.worldmap_rust_bin)
+                if rust_bin is None and map_settings.render_engine == "rust":
+                    logger.warning("未找到 Rust 地图引擎，回退 Python 多进程")
+            if rust_bin is not None and map_settings.render_engine == "auto":
+                # 用空任务探测，避免旧引擎在读取百万行后才报协议不匹配。
+                try:
+                    await plan_tiles_rust(rust_bin, rows=[], force=False, workers=1)
+                except LegacyRenderer:
+                    logger.warning("旧版 Rust 引擎缺少 plan 模式，自动使用 Python 多进程")
+                    rust_bin = None
+            workers = render_worker.render_parallelism(
+                settings.worldmap_render_workers, rust=rust_bin is not None
+            )
+            use_multiprocess = _native_pipeline() and rust_bin is None
             for dim_id, dim_key in dim_refs:
                 _RENDER_PROGRESS.current_dimension = dim_key
                 _RENDER_PROGRESS.phase = "scanning"
-                # 1. 可选：管理员从服务器世界 .mca 主动发现已生成区块并点亮
-                if discover_from_world and settings.mc_world_root:
-                    world_chunks = await asyncio.to_thread(
-                        list_available_world_chunks,
-                        settings.mc_world_root,
-                        dim_key,
-                    )
-                    if world_chunks:
-                        items = [
-                            ChunkReportItem(cx=cx, cz=cz, observed_at=ts)
-                            for cx, cz, ts in world_chunks
-                        ]
-                        await worldmap_repo.report_lit_chunks(
-                            session,
-                            dim_key,
-                            triggered_by_account_id,
-                            items,
-                        )
-
-                all_lit = (
-                    await session.execute(
-                        select(LitChunk).where(LitChunk.dimension_id == dim_id)
-                    )
-                ).scalars().all()
-                if not all_lit:
-                    continue
-
-                # 2. 检查服务器 .mca 文件是否有更新时间戳（已点亮区块建筑变化自动覆盖）
-                if settings.mc_world_root:
-                    check_input = [
-                        (c.cx, c.cz, c.last_rendered_at) for c in all_lit if not c.dirty
-                    ]
-                    if check_input:
-                        stale_mca = await asyncio.to_thread(
-                            _check_fresh_mca_timestamps,
-                            settings.mc_world_root,
-                            dim_key,
-                            check_input,
-                        )
-                        if stale_mca:
-                            lit_by_coord = {(c.cx, c.cz): c for c in all_lit}
-                            for cx, cz, mca_ts in stale_mca:
-                                row = lit_by_coord.get((cx, cz))
-                                if row is not None:
-                                    row.dirty = True
-                                    if mca_ts > row.last_contributed_at:
-                                        row.last_contributed_at = mca_ts
-
-                # 3. 按 z-1 的 2×2 区域成组并公平排序（卸载到线程，不阻塞主事件循环）
-                lit_snapshot = [
-                    (
-                        c.id,
-                        c.cx,
-                        c.cz,
-                        c.tx,
-                        c.ty,
-                        c.revision,
-                        c.first_lit_at,
-                        c.last_contributed_at,
-                        c.last_rendered_at,
-                        c.first_contributor_account_id,
-                        c.last_contributor_account_id,
-                        c.dirty,
-                    )
-                    for c in all_lit
-                ]
-                # 释放扫描/发现阶段可能持有的维度行锁，避免在后续多进程算图期间阻塞其他写接口
-                await session.commit()
-
-                chunks_by_tile, ordered_dirty_tiles = await asyncio.to_thread(
-                    _group_and_order_dirty_tiles, lit_snapshot, force=force
+                plans = await _plan_dimension(
+                    session, dim_id, dim_key, settings.mc_world_root,
+                    discover=discover_from_world, account_id=triggered_by_account_id,
+                    force=force, rust_bin=rust_bin, workers=workers,
                 )
-                if not ordered_dirty_tiles:
+                dim_updated_z1 = await worldmap_repo.list_pending_pyramid_tiles(session, dim_id)
+                await session.commit()
+                if not plans and not dim_updated_z1:
                     continue
-
                 _RENDER_PROGRESS.phase = "rendering"
-                _RENDER_PROGRESS.total_tiles += len(ordered_dirty_tiles)
-                dim_updated_z1: set[tuple[int, int]] = set()
+                _RENDER_PROGRESS.total_tiles += len(plans)
                 dim_latest_contributor: Optional[int] = triggered_by_account_id
                 dim_latest_ts = run_started
 
-                can_use_native_pipeline = (
-                    render_z0_tile_png is _DEFAULT_RENDER_Z0
-                    and render_parent_tile_png is _DEFAULT_RENDER_PARENT
-                    and write_tile_cas is _DEFAULT_WRITE_TILE_CAS
-                )
-                rust_bin: Optional[str] = None
-                if can_use_native_pipeline and map_settings.render_engine in ("auto", "rust"):
-                    rust_bin = find_rust_renderer_bin(settings.worldmap_rust_bin)
-                    if rust_bin is None and map_settings.render_engine == "rust":
-                        logger.warning(
-                            "worldmap render_engine=rust requested but pch-anvil-render binary not found; falling back to Python"
-                        )
-
-                use_multiprocess = can_use_native_pipeline and rust_bin is None
-                workers = _resolve_render_workers(settings.worldmap_render_workers)
-                rust_batch_size = max(effective_batch_size, 128) if rust_bin is not None else effective_batch_size
                 pool_cm = (
                     ProcessPoolExecutor(
                         max_workers=workers,
@@ -840,11 +793,11 @@ async def run_render_cycle(
                 loop = asyncio.get_running_loop()
 
                 with pool_cm as render_pool:
-                    # 4. 每批先在事务外并行算图并 CAS 写盘，再开毫秒级短事务一次性落库提交
-                    for batch_start in range(0, len(ordered_dirty_tiles), rust_batch_size):
-                        batch_tiles = ordered_dirty_tiles[
-                            batch_start : batch_start + rust_batch_size
-                        ]
+                    # 两种引擎遵守相同的提交边界。整批只写一次区块状态。
+                    for batch_start in range(0, len(plans), effective_batch_size):
+                        # 用读盘前的水位，防止把算图期间才落盘的变化一并标成已读。
+                        batch_started = _now_utc()
+                        batch = plans[batch_start:batch_start + effective_batch_size]
                         batch_created_files = []
                         batch_obsolete: set[str] = set()
                         rendered_batch: dict[
@@ -854,17 +807,7 @@ async def run_render_cycle(
 
                         # Phase A（无 DB 事务 / 无锁）：优先 Rust rayon 并行算图落盘，其次 Python 多进程池
                         if rust_bin is not None:
-                            tile_tasks = [
-                                (
-                                    tx,
-                                    ty,
-                                    [
-                                        (int(c["cx"]), int(c["cz"]))  # type: ignore[arg-type]
-                                        for c in chunks_by_tile[(tx, ty)]
-                                    ],
-                                )
-                                for tx, ty in batch_tiles
-                            ]
+                            tile_tasks = [(t.tx, t.ty, t.coords) for t in batch]
 
                             def _on_rust_tile_done() -> None:
                                 _RENDER_PROGRESS.done_tiles += 1
@@ -890,14 +833,11 @@ async def run_render_cycle(
                                     settings.map_data_root,
                                     settings.mc_mods_root,
                                     dim_key,
-                                    tx,
-                                    ty,
-                                    [
-                                        (int(c["cx"]), int(c["cz"]))  # type: ignore[arg-type]
-                                        for c in chunks_by_tile[(tx, ty)]
-                                    ],
+                                    tile.tx,
+                                    tile.ty,
+                                    tile.coords,
                                 )
-                                for tx, ty in batch_tiles
+                                for tile in batch
                             ]
                             for done_fut in asyncio.as_completed(futures):
                                 (
@@ -922,11 +862,8 @@ async def run_render_cycle(
                                 )
                                 _RENDER_PROGRESS.done_tiles += 1
                         else:
-                            for tx, ty in batch_tiles:
-                                coords = [
-                                    (int(c["cx"]), int(c["cz"]))  # type: ignore[arg-type]
-                                    for c in chunks_by_tile[(tx, ty)]
-                                ]
+                            for tile in batch:
+                                tx, ty, coords = tile.tx, tile.ty, tile.coords
                                 async with _RENDER_SEMAPHORE:
                                     png_bytes, mca_cnt, mca_ts = await asyncio.to_thread(
                                         render_z0_tile_png,
@@ -959,7 +896,9 @@ async def run_render_cycle(
                                 )
                                 _RENDER_PROGRESS.done_tiles += 1
 
-                        # Phase B（毫秒级短事务）：集中 bump revision + 落库 z0 + 更新 z-1 + commit
+                        # 精确匹配每个区块的快照版本，避免吞掉算图期间到达的新上报。
+                        ids = [cid for tile in batch for cid in tile.chunk_ids]
+                        revisions = [rev for tile in batch for rev in tile.revisions]
                         dim_obj = await worldmap_repo.get_dimension_by_key(session, dim_key)
                         if dim_obj is None:
                             break
@@ -968,24 +907,10 @@ async def run_render_cycle(
                         latest_dim_contributor: Optional[int] = triggered_by_account_id
                         latest_dim_ts = run_started
 
-                        for tx, ty in batch_tiles:
-                            tile_chunks = chunks_by_tile[(tx, ty)]
-                            rendered_chunk_ids = [
-                                int(c["id"]) for c in tile_chunks  # type: ignore[arg-type]
-                            ]
-                            max_rendered_rev = max(
-                                int(c["revision"]) for c in tile_chunks  # type: ignore[arg-type]
-                            )
-                            latest_chunk = max(
-                                tile_chunks,
-                                key=lambda c: c["last_contributed_at"],  # type: ignore[arg-type,return-value]
-                            )
-                            tile_contributor = (
-                                latest_chunk["last_contributor_account_id"]
-                                or latest_chunk["first_contributor_account_id"]
-                                or triggered_by_account_id
-                            )
-                            tile_source_ts: datetime = latest_chunk["last_contributed_at"]  # type: ignore[assignment]
+                        for tile in batch:
+                            tx, ty = tile.tx, tile.ty
+                            tile_contributor = tile.contributor or triggered_by_account_id
+                            tile_source_ts = from_epoch_us(tile.source_us)
 
                             (
                                 rel_path,
@@ -999,9 +924,9 @@ async def run_render_cycle(
                                 tile_source_ts = mca_ts
 
                             note = (
-                                f"服务器 .mca 渲染 {mca_cnt}/{len(tile_chunks)} 区块"
+                                f"服务器 .mca 渲染 {mca_cnt}/{len(tile.coords)} 区块"
                                 if mca_cnt > 0
-                                else f"点亮区块占位渲染 {len(tile_chunks)} 区块"
+                                else f"点亮区块占位渲染 {len(tile.coords)} 区块"
                             )
                             z0_tile, ver_created = await worldmap_repo.upsert_tile_and_version(
                                 session,
@@ -1011,8 +936,8 @@ async def run_render_cycle(
                                 ty=ty,
                                 file_path=rel_path,
                                 content_hash=content_hash,
-                                lit_chunk_count=len(tile_chunks),
-                                contributor_account_id=tile_contributor,  # type: ignore[arg-type]
+                                lit_chunk_count=len(tile.coords),
+                                contributor_account_id=tile_contributor,
                                 trigger_reason=trigger_reason,
                                 source_timestamp=tile_source_ts,
                                 revision=rev,
@@ -1030,11 +955,8 @@ async def run_render_cycle(
                                     created_files=batch_created_files,
                                     obsolete_candidates=batch_obsolete,
                                 )
-                            await worldmap_repo.mark_tile_chunks_rendered(
-                                session, rendered_chunk_ids, max_rendered_rev, _now_utc()
-                            )
 
-                            total_chunks_processed += len(tile_chunks)
+                            total_chunks_processed += len(tile.coords)
                             total_tiles_updated += 1
                             if ver_created:
                                 total_versions_created += 1
@@ -1043,10 +965,13 @@ async def run_render_cycle(
                             _RENDER_PROGRESS.new_versions_created = total_versions_created
                             updated_z0.add((tx, ty))
                             if tile_contributor is not None:
-                                latest_dim_contributor = tile_contributor  # type: ignore[assignment]
+                                latest_dim_contributor = tile_contributor
                             if tile_source_ts > latest_dim_ts:
                                 latest_dim_ts = tile_source_ts
 
+                        await worldmap_repo.mark_batch_chunks_rendered(
+                            session, dim_id, ids, revisions, batch_started
+                        )
                         if updated_z0:
                             p_tiles, p_vers = await _rebuild_pyramid_ancestors(
                                 session,
@@ -1142,11 +1067,7 @@ async def run_render_cycle(
 
         except Exception as exc:
             await session.rollback()
-            for rel_path in batch_created_files:
-                try:
-                    cleanup_tile_file(settings.map_data_root, rel_path)
-                except Exception:
-                    logger.warning("cleanup orphan tile failed: %s", rel_path)
+            await _cleanup_failed_batch(session, settings.map_data_root, batch_created_files)
             logger.exception("worldmap render cycle failed: %s", exc)
             failed_at = _now_utc()
             _RENDER_PROGRESS.running = False
@@ -1156,11 +1077,12 @@ async def run_render_cycle(
             # 若前序批次已提交过 run_row，原地更新为 failed 并保留累计进度，避免残留僵尸 running 行
             existing_run = await session.get(MapRenderRun, run_row_id)
             if existing_run is not None:
+                # 当前批回滚后，以数据库中最后一次成功提交的进度为准。
+                _RENDER_PROGRESS.chunks_processed = existing_run.chunks_processed
+                _RENDER_PROGRESS.tiles_updated = existing_run.tiles_updated
+                _RENDER_PROGRESS.new_versions_created = existing_run.new_versions_created
                 existing_run.status = "failed"
                 existing_run.error_message = str(exc)[:500]
-                existing_run.chunks_processed = total_chunks_processed
-                existing_run.tiles_updated = total_tiles_updated
-                existing_run.new_versions_created = total_versions_created
                 existing_run.finished_at = _now_utc()
             else:
                 fail_row = MapRenderRun(
@@ -1297,17 +1219,14 @@ async def rollback_tile(
                 note=f"随 z0 ({tx},{ty}) 回滚同步刷新",
             )
         await session.commit()
+        created_files.clear()
         if obsolete_candidates:
             await _cleanup_unreferenced_candidates(
                 session, settings.map_data_root, obsolete_candidates, grace_seconds=0
             )
     except Exception:
         await session.rollback()
-        for rel in created_files:
-            try:
-                cleanup_tile_file(settings.map_data_root, rel)
-            except Exception:
-                pass
+        await _cleanup_failed_batch(session, settings.map_data_root, created_files)
         raise
 
     return TileRollbackResponse(
@@ -1607,6 +1526,7 @@ class WorldMapScheduler:
             try:
                 async with async_session_factory() as session:
                     snap = await worldmap_repo.get_settings_snapshot(session)
+                    await session.commit()
                     if snap.auto_render_enabled and not self._should_pause_for_no_players():
                         await run_render_cycle(session, trigger_reason="scheduled")
                     gc_due = self._last_gc_at is None or (

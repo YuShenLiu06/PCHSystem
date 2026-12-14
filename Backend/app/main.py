@@ -23,7 +23,8 @@ from app.core.config import get_settings
 from app.core.db import async_session_factory
 from app.core.web_probe import probe_web
 from app.services.admin_account_service import sync_admin_account
-from app.services.worldmap.service import scheduler as worldmap_scheduler
+from app.services.worldmap.render_worker import isolate_render_cpus
+from app.services.worldmap.service import scheduler as worldmap_scheduler, stop_background_render
 
 logger = logging.getLogger(__name__)
 
@@ -39,12 +40,14 @@ async def _lifespan(app: FastAPI):
         except (OperationalError, ProgrammingError) as exc:
             # 首启未跑 alembic 等场景：记日志放行，不阻断 /healthz 与其余端点
             logger.error("admin account sync failed: %s", exc)
-    if settings.map_data_root.strip():
-        worldmap_scheduler.start()
-    try:
-        yield
-    finally:
-        await worldmap_scheduler.stop()
+    with isolate_render_cpus(settings):
+        if settings.map_data_root.strip():
+            worldmap_scheduler.start()
+        try:
+            yield
+        finally:
+            await worldmap_scheduler.stop()
+            await stop_background_render()
 
 
 def _backend_version() -> str:

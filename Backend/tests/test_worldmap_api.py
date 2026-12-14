@@ -1207,3 +1207,36 @@ async def test_worldmap_fair_queue_order_and_mid_batch_failure_cleanup(
         assert latest.status == "failed"
         assert "simulated batch-2 boom" in (latest.error_message or "")
         assert latest.chunks_processed == 1
+
+
+@pytest.mark.asyncio
+async def test_render_busy_and_resume_missing_pyramid(client, tmp_path, monkeypatch):
+    """重复请求显式冲突。中断后即使没有脏区块，也要补齐最后一批的高层瓦片。"""
+    from sqlalchemy import delete, select
+    from app.models.worldmap import MapTile
+    from app.services.worldmap import service
+    from app.schemas.worldmap import RenderProgressResponse
+
+    monkeypatch.setenv("MAP_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("MC_WORLD_ROOT", "")
+    _, auth = await seed_player_with_account("MapAdmin", role="admin")
+    headers = {"Authorization": auth}
+    with monkeypatch.context() as busy:
+        busy.setattr(service, "_RENDER_PROGRESS", RenderProgressResponse(running=True))
+        resp = await client.post("/v1/map/admin/render-now", headers=headers, json={"background": True})
+        assert resp.status_code == 409
+
+    dim = "minecraft:the_end"
+    resp = await client.post("/v1/map/sync/chunks", headers=headers, json={
+        "dimension_key": dim, "chunks": [{"cx": -1, "cz": 2}]
+    })
+    assert resp.status_code == 200
+    async with async_session_factory() as session:
+        await run_render_cycle(session, dimension_key=dim)
+        await session.execute(delete(MapTile).where(MapTile.z <= -2))
+        await session.commit()
+        repaired = await run_render_cycle(session, dimension_key=dim)
+        assert repaired.chunks_processed == 0 and repaired.tiles_updated == 3
+        assert set((await session.scalars(select(MapTile.z))).all()) == {0, -1, -2, -3, -4}
+        again = await run_render_cycle(session, dimension_key=dim)
+        assert again.tiles_updated == 0

@@ -65,6 +65,12 @@ jobs:
       - name: 安装依赖
         run: pip install -e "./Backend[dev]"
 
+      - name: 编译并测试地图渲染器，启用后端跨引擎回归
+        working-directory: Backend/rust/pch-anvil-render
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+
       - name: alembic 建表
         working-directory: Backend
         run: alembic upgrade head

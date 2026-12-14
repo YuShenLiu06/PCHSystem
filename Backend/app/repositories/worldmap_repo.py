@@ -10,9 +10,10 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from typing import Optional
 
-from sqlalchemy import and_, delete, func, literal, or_, select, tuple_, update
+from sqlalchemy import and_, delete, func, literal, or_, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -46,6 +47,7 @@ from app.schemas.worldmap import (
 )
 from app.services.worldmap.anvil_renderer import read_waypoint_surface_y
 from app.services.worldmap.rust_bridge import find_rust_renderer_bin
+from app.services.worldmap.tile_plan import RenderRow
 
 DEFAULT_DIMENSIONS: tuple[tuple[str, str], ...] = (
     ("minecraft:overworld", "主世界"),
@@ -202,22 +204,25 @@ async def update_settings(
 
 async def ensure_default_dimensions(session: AsyncSession) -> list[MapDimension]:
     """确保主世界 / 下界 / 末地三个默认维度存在（幂等）。"""
+    # 已存在的维度也可能正在更新，ON CONFLICT DO NOTHING 会等待对方提交。
+    # 概览请求只读现存目录，空库或部分缺失时才插入缺项。
+    query = select(MapDimension).order_by(MapDimension.id)
+    dims = list(await session.scalars(query))
+    existing = {d.dimension_key for d in dims}
     now = _now_utc()
-    for dim_key, disp in DEFAULT_DIMENSIONS:
-        stmt = (
-            pg_insert(MapDimension)
-            .values(dimension_key=dim_key, display_name=disp, updated_at=now)
-            .on_conflict_do_nothing(index_elements=[MapDimension.dimension_key])
-        )
-        await session.execute(stmt)
-    await session.flush()
-    return list(
-        (
-            await session.execute(
-                select(MapDimension).order_by(MapDimension.id.asc())
-            )
-        ).scalars().all()
+    missing = [
+        dict(dimension_key=key, display_name=name, updated_at=now)
+        for key, name in DEFAULT_DIMENSIONS
+        if key not in existing
+    ]
+    if not missing:
+        return dims
+    await session.execute(
+        pg_insert(MapDimension)
+        .values(missing)
+        .on_conflict_do_nothing(index_elements=[MapDimension.dimension_key])
     )
+    return list(await session.scalars(query))
 
 
 async def get_or_create_dimension(
@@ -322,6 +327,39 @@ async def list_dimension_summaries(session: AsyncSession) -> list[DimensionSumma
 # ===========================================================================
 
 
+# 每次仅传三个数组。维度行锁串行化同一维度的上报，在一个快照中区分新增和更新；
+# 保留原始坐标顺序分配新 id，避免相同时间戳下的贡献归属随查询计划变化。
+_REPORT_CHUNKS = text("""
+    WITH changes AS (
+        SELECT r.cx, r.cz, r.ts, r.ord, c.id
+        FROM unnest(
+            CAST(:xs AS integer[]), CAST(:zs AS integer[]), CAST(:times AS timestamptz[])
+        ) WITH ORDINALITY AS r(cx, cz, ts, ord)
+        LEFT JOIN worldmap.lit_chunks AS c
+          ON c.dimension_id = :dimension_id AND c.cx = r.cx AND c.cz = r.cz
+        WHERE c.id IS NULL OR r.ts > c.last_contributed_at
+    ), inserted AS (
+        INSERT INTO worldmap.lit_chunks (
+            dimension_id, cx, cz, tx, ty, first_contributor_account_id,
+            last_contributor_account_id, first_lit_at, last_contributed_at, dirty, revision
+        )
+        SELECT :dimension_id, cx, cz, cx >> 4, cz >> 4, :account_id,
+               :account_id, ts, ts, true, :revision
+        FROM changes WHERE id IS NULL ORDER BY ord
+        RETURNING cx, cz
+    ), updated AS (
+        UPDATE worldmap.lit_chunks AS c
+        SET last_contributed_at = r.ts,
+            last_contributor_account_id = coalesce(:account_id, c.last_contributor_account_id),
+            dirty = true, revision = :revision
+        FROM changes AS r WHERE r.id = c.id AND r.ts > c.last_contributed_at
+        RETURNING c.id
+    )
+    SELECT count(*), min(cx), max(cx), min(cz), max(cz), (SELECT count(*) FROM updated)
+    FROM inserted
+""")
+
+
 async def report_lit_chunks(
     session: AsyncSession,
     dimension_key: str,
@@ -355,82 +393,38 @@ async def report_lit_chunks(
     if not dedup:
         return 0, 0, 0, dim.head_revision
 
-    coords = list(dedup.keys())
-    # 先对维度加 FOR UPDATE 行锁，再精确按坐标元组查已有行（防并发双插 500 + 防稀疏包围盒全表扫）
-    dim_locked = (
-        await session.execute(
-            select(MapDimension).where(MapDimension.id == dim.id).with_for_update()
+    # 等锁后必须重新读取 head_revision，避免并发上报复用同一版本。
+    dim = await _lock_dimension(session, dim.id)
+    next_rev = dim.head_revision + 1
+    newly_lit = updated_latest = 0
+    coords = iter(dedup)
+    while batch := list(islice(coords, 8192)):
+        result = await session.execute(
+            _REPORT_CHUNKS,
+            dict(
+                dimension_id=dim.id,
+                account_id=account_id,
+                revision=next_rev,
+                xs=[x for x, _ in batch],
+                zs=[z for _, z in batch],
+                times=[dedup[coord] for coord in batch],
+            ),
         )
-    ).scalar_one()
+        added, min_x, max_x, min_z, max_z, updated = result.one()
+        newly_lit += added
+        updated_latest += updated
+        if added:
+            dim.min_cx = min_x if dim.min_cx is None else min(dim.min_cx, min_x)
+            dim.max_cx = max_x if dim.max_cx is None else max(dim.max_cx, max_x)
+            dim.min_cz = min_z if dim.min_cz is None else min(dim.min_cz, min_z)
+            dim.max_cz = max_z if dim.max_cz is None else max(dim.max_cz, max_z)
 
-    # PostgreSQL / asyncpg 单条 SQL 绑定参数上限 32,767；每坐标占 2 参数，按 4000 坐标分批查询防超限
-    existing_map: dict[tuple[int, int], LitChunk] = {}
-    _COORD_QUERY_BATCH = 4000
-    for i in range(0, len(coords), _COORD_QUERY_BATCH):
-        chunk_coords = coords[i : i + _COORD_QUERY_BATCH]
-        batch_rows = (
-            await session.execute(
-                select(LitChunk).where(
-                    LitChunk.dimension_id == dim.id,
-                    tuple_(LitChunk.cx, LitChunk.cz).in_(chunk_coords),
-                )
-            )
-        ).scalars().all()
-        for r in batch_rows:
-            existing_map[(r.cx, r.cz)] = r
-
-    newly_lit = 0
-    updated_latest = 0
-    ignored_older = 0
-    pending_inserts = 0
-
-    next_rev = dim_locked.head_revision + 1
-    changed = False
-
-    for (cx, cz), ts in dedup.items():
-        row = existing_map.get((cx, cz))
-        if row is None:
-            session.add(
-                LitChunk(
-                    dimension_id=dim.id,
-                    cx=cx,
-                    cz=cz,
-                    tx=cx >> 4,
-                    ty=cz >> 4,
-                    first_contributor_account_id=account_id,
-                    last_contributor_account_id=account_id,
-                    first_lit_at=ts,
-                    last_contributed_at=ts,
-                    dirty=True,
-                    revision=next_rev,
-                )
-            )
-            newly_lit += 1
-            pending_inserts += 1
-            changed = True
-            dim_locked.min_cx = cx if dim_locked.min_cx is None else min(dim_locked.min_cx, cx)
-            dim_locked.max_cx = cx if dim_locked.max_cx is None else max(dim_locked.max_cx, cx)
-            dim_locked.min_cz = cz if dim_locked.min_cz is None else min(dim_locked.min_cz, cz)
-            dim_locked.max_cz = cz if dim_locked.max_cz is None else max(dim_locked.max_cz, cz)
-            if pending_inserts >= 2000:
-                await session.flush()
-                pending_inserts = 0
-        elif ts > row.last_contributed_at:
-            row.last_contributed_at = ts
-            if account_id is not None:
-                row.last_contributor_account_id = account_id
-            row.dirty = True
-            row.revision = next_rev
-            updated_latest += 1
-            changed = True
-        else:
-            ignored_older += 1
-
-    if changed:
-        dim_locked.head_revision = next_rev
-        dim_locked.updated_at = now
-    await session.flush()
-    return newly_lit, updated_latest, ignored_older, dim_locked.head_revision
+    if newly_lit or updated_latest:
+        dim.head_revision = next_rev
+        dim.updated_at = now
+        await session.flush()
+    ignored_older = len(dedup) - newly_lit - updated_latest
+    return newly_lit, updated_latest, ignored_older, dim.head_revision
 
 
 async def list_chunks_attribution(
@@ -573,6 +567,9 @@ async def upsert_tile_and_version(
 
     is_first = tile.version_no == 0
     if not is_first and tile.content_hash == content_hash and trigger_reason != "rollback":
+        # 高层即使像素相同，也要记住已汇总到哪个版本，避免每轮重复补建。
+        if z <= -2:
+            tile.revision = revision
         tile.lit_chunk_count = lit_chunk_count
         tile.updated_at = now
         if contributor_account_id is not None:
@@ -1313,22 +1310,91 @@ async def list_recent_render_runs(
     ]
 
 
-async def mark_tile_chunks_rendered(
+async def list_pending_pyramid_tiles(
+    session: AsyncSession, dimension_id: int
+) -> set[tuple[int, int]]:
+    """找回中断前已提交的 z=-1 瓦片中，父级尚未生成或版本落后的坐标。"""
+    # 与算图采用相同的算术右移，负奇数坐标也向下取整。
+    result = await session.execute(
+        text("""
+            SELECT child.tx, child.ty
+            FROM worldmap.tiles AS child
+            LEFT JOIN worldmap.tiles AS parent
+              ON parent.dimension_id = child.dimension_id AND parent.z = -2
+             AND parent.tx = (child.tx >> 1) AND parent.ty = (child.ty >> 1)
+            WHERE child.dimension_id = :dimension_id AND child.z = -1
+              AND (parent.id IS NULL OR child.revision > parent.revision)
+        """),
+        {"dimension_id": dimension_id},
+    )
+    return {(tx, ty) for tx, ty in result}
+
+
+async def load_render_rows(session: AsyncSession, dimension_id: int) -> list[RenderRow]:
+    """按游标分批读取渲染快照，时间由 PG 直接转成 UTC 微秒，不创建区块 ORM 实例。"""
+    query = text("""
+        SELECT id, cx, cz, revision,
+               CAST(extract(epoch FROM first_lit_at) * 1000000 AS bigint),
+               CAST(extract(epoch FROM last_contributed_at) * 1000000 AS bigint),
+               CAST(extract(epoch FROM last_rendered_at) * 1000000 AS bigint),
+               first_contributor_account_id, last_contributor_account_id, dirty
+        FROM worldmap.lit_chunks WHERE dimension_id = :dimension_id
+    """)
+    result = await session.stream(query, {"dimension_id": dimension_id})
+    rows: list[RenderRow] = []
+    try:
+        async for batch in result.partitions(8192):
+            rows.extend(map(tuple, batch))
+    finally:
+        await result.close()
+    return rows
+
+
+async def mark_stale_chunks(
     session: AsyncSession,
+    dimension_id: int,
+    changes: list[tuple[int, int, datetime]],
+) -> None:
+    """按 (区块 id, 快照版本, 存档时间) 标记存档变更，不覆盖扫描期间的新上报。"""
+    if not changes:
+        return
+    ids, revisions, times = zip(*changes)
+    await session.execute(
+        text("""
+            UPDATE worldmap.lit_chunks AS c
+            SET dirty = true, last_contributed_at = greatest(c.last_contributed_at, r.ts)
+            FROM unnest(
+                CAST(:ids AS bigint[]), CAST(:revisions AS bigint[]), CAST(:times AS timestamptz[])
+            ) AS r(id, revision, ts)
+            WHERE c.dimension_id = :dimension_id AND c.id = r.id AND c.revision = r.revision
+        """),
+        dict(dimension_id=dimension_id, ids=ids, revisions=revisions, times=times),
+    )
+
+
+async def mark_batch_chunks_rendered(
+    session: AsyncSession,
+    dimension_id: int,
     chunk_ids: list[int],
-    max_rendered_rev: int,
+    revisions: list[int],
     rendered_at: datetime,
 ) -> None:
-    """仅清理本次实际参与渲染且期间未被新上报覆盖的区块脏标记，防吞掉并发新点亮区块。"""
+    """按区块精确匹配快照版本。一次写入整批，不在 Python 中同步遍历 ORM 会话。"""
+    if len(chunk_ids) != len(revisions):
+        raise ValueError("区块 ID 和版本数量必须相同")
     if not chunk_ids:
         return
     await session.execute(
-        update(LitChunk)
-        .where(
-            LitChunk.id.in_(chunk_ids),
-            LitChunk.revision <= max_rendered_rev,
-        )
-        .values(dirty=False, last_rendered_at=rendered_at)
+        text("""
+            UPDATE worldmap.lit_chunks AS c
+            SET dirty = false, last_rendered_at = :rendered_at
+            FROM unnest(CAST(:ids AS bigint[]), CAST(:revisions AS bigint[])) AS r(id, revision)
+            WHERE c.dimension_id = :dimension_id AND c.id = r.id AND c.revision = r.revision
+        """),
+        dict(
+            dimension_id=dimension_id, ids=chunk_ids,
+            revisions=revisions, rendered_at=rendered_at,
+        ),
     )
 
 

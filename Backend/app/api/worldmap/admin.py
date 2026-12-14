@@ -21,6 +21,7 @@ from app.schemas.worldmap import (
     WorldMapSettingsUpdate,
 )
 from app.services.worldmap.service import (
+    RenderBusy,
     get_render_progress,
     run_render_cycle,
     run_version_gc,
@@ -107,14 +108,18 @@ async def post_render_now(
                 force=body.force,
                 discover_from_world=body.discover_from_world,
             )
+        admin_id = admin.id
+        await session.commit()  # 等待工作进程时释放鉴权查询开启的只读事务
         return await run_render_cycle(
             session,
             trigger_reason="manual",
-            triggered_by_account_id=admin.id,
+            triggered_by_account_id=admin_id,
             dimension_key=body.dimension_key,
             force=body.force,
             discover_from_world=body.discover_from_world,
         )
+    except RenderBusy as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     except MapDataNotConfigured as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
 
