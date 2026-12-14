@@ -295,7 +295,8 @@ kbd {
 .pch-progress__fill {
   height: 100%;
   background-color: var(--pch-accent);
-  transition: width var(--pch-dur-base) var(--pch-ease);
+  transform-origin: left;
+  transition: transform var(--pch-dur-base) var(--pch-ease);
 }
 
 .pch-progress__fill--over {

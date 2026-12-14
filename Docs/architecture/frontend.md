@@ -138,8 +138,8 @@ sequenceDiagram
 - **account 级**：manager 与 owner 锚定 `web_account_id`，同账号任一 UUID 继承权限（R-5 一致）
 
 **协管员管理面板**（`SheetEditor` 内联）：
-- **Owner 可见**：协管员列表 + 增/撤销按钮
-- **全员可见**：协管员列表（display_name 展示）
+- 项目所有者和全局管理员可以添加或撤销协管员。协管员可以退出自己的协管身份。其他玩家只能查看列表。
+- [手机材料清单](images/sheet-collection.png)直接展示缺口。删除、打回或解除已有交付的认领前先说明影响。确认期间操作对象变化时，用户需重新核对。
 - **授予流程**：玩家名联想（el-autocomplete 远程搜索）→ 选中后存 uuid → `POST /sheets/{id}/managers {player_uuid}`
 - **撤销流程**：`DELETE /sheets/{id}/managers {web_account_id}`（self-revoke 需 `player.web_account_id is not null`）
 - **权限矩阵**：详见 [`Docs/architecture/api/sheets.md`](./api/sheets.md) §7.1（M01-M26 全覆盖）
