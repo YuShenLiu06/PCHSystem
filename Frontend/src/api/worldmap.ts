@@ -3,6 +3,7 @@ import { http } from '../utils/http'
 export type WaypointVisibility = 'public' | 'personal' | 'shared'
 export type TileTriggerReason = 'scheduled' | 'manual' | 'client_sync' | 'rollback'
 export type TileStorageKind = 'full' | 'reverse_delta'
+export type RenderEngine = 'auto' | 'rust' | 'python'
 
 export interface WorldMapSettings {
   sync_enabled: boolean
@@ -13,6 +14,8 @@ export interface WorldMapSettings {
   version_retention_count: number
   version_retention_days: number
   gc_interval_hours: number
+  render_engine: RenderEngine
+  rust_renderer_available: boolean
 }
 
 export interface WorldMapSettingsUpdate {
@@ -24,6 +27,7 @@ export interface WorldMapSettingsUpdate {
   version_retention_count?: number
   version_retention_days?: number
   gc_interval_hours?: number
+  render_engine?: RenderEngine
 }
 
 export interface WorldMapStorageStats {

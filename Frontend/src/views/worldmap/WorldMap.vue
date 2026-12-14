@@ -171,7 +171,9 @@ const settingsForm = reactive({
   version_retention_count: 20,
   version_retention_days: 30,
   gc_interval_hours: 24,
+  render_engine: 'auto' as 'auto' | 'rust' | 'python',
 })
+const rustRendererAvailable = ref(false)
 
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || bytes < 0) return '—'
@@ -298,6 +300,8 @@ async function loadAll(recenter = false): Promise<void> {
     settingsForm.version_retention_count = ov.settings.version_retention_count
     settingsForm.version_retention_days = ov.settings.version_retention_days
     settingsForm.gc_interval_hours = ov.settings.gc_interval_hours
+    settingsForm.render_engine = ov.settings.render_engine ?? 'auto'
+    rustRendererAvailable.value = Boolean(ov.settings.rust_renderer_available)
 
     if (
       ov.dimensions.length > 0 &&
@@ -560,6 +564,8 @@ async function openSettingsDialog(): Promise<void> {
     settingsForm.version_retention_count = resp.settings.version_retention_count
     settingsForm.version_retention_days = resp.settings.version_retention_days
     settingsForm.gc_interval_hours = resp.settings.gc_interval_hours
+    settingsForm.render_engine = resp.settings.render_engine ?? 'auto'
+    rustRendererAvailable.value = Boolean(resp.settings.rust_renderer_available)
     recentRuns.value = resp.recent_runs
     storageStats.value = resp.storage_stats
   } catch {
@@ -1138,6 +1144,18 @@ onBeforeUnmount(() => {
         </el-form-item>
         <el-form-item label="启用固定周期覆盖">
           <el-switch v-model="settingsForm.auto_render_enabled" />
+        </el-form-item>
+        <el-form-item label="渲染引擎">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+            <el-select v-model="settingsForm.render_engine" style="width: 190px">
+              <el-option label="自动（优先 Rust）" value="auto" />
+              <el-option label="Rust 原生引擎" value="rust" />
+              <el-option label="Python 多进程" value="python" />
+            </el-select>
+            <el-tag :type="rustRendererAvailable ? 'success' : 'info'" size="small">
+              {{ rustRendererAvailable ? 'Rust 引擎就绪' : '未检测到 Rust（将回退 Python）' }}
+            </el-tag>
+          </div>
         </el-form-item>
         <el-form-item label="固定刷新周期（秒）">
           <el-input-number

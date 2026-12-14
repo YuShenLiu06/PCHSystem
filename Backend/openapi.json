@@ -9923,6 +9923,21 @@
             "minimum": 1.0,
             "title": "Gc Interval Hours",
             "default": 24
+          },
+          "render_engine": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "rust",
+              "python"
+            ],
+            "title": "Render Engine",
+            "default": "auto"
+          },
+          "rust_renderer_available": {
+            "type": "boolean",
+            "title": "Rust Renderer Available",
+            "default": false
           }
         },
         "type": "object",
@@ -10027,6 +10042,22 @@
               }
             ],
             "title": "Gc Interval Hours"
+          },
+          "render_engine": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "rust",
+                  "python"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Render Engine"
           }
         },
         "type": "object",
