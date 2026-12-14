@@ -150,9 +150,16 @@ kbd {
   margin: 0;
   padding: 0;
   height: calc(100svh - var(--pch-header-h));
+  height: calc(100dvh - var(--pch-header-h));
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+@media (max-width: 820px) {
+  :root {
+    --pch-header-h: 46px;
+  }
 }
 
 /* ---------- 文本工具类（替代散落的硬编码 #999/#666/#ccc） ---------- */
