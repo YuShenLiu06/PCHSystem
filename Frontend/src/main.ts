@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import ElementPlus from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 
 // 样式层叠顺序（不可调换）：
 // 1. tokens        —— --pch-* 定义
@@ -20,4 +21,4 @@ import { initTheme } from './composables/useTheme'
 // 挂载前定主题，避免首帧闪色（FOUC）
 initTheme()
 
-createApp(App).use(createPinia()).use(router).use(ElementPlus).mount('#app')
+createApp(App).use(createPinia()).use(router).use(ElementPlus, { locale: zhCn }).mount('#app')

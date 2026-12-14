@@ -14,8 +14,8 @@ export interface WorldMapSettings {
   version_retention_count: number
   version_retention_days: number
   gc_interval_hours: number
-  render_engine: RenderEngine
-  rust_renderer_available: boolean
+  render_engine?: RenderEngine
+  rust_renderer_available?: boolean
 }
 
 export interface WorldMapSettingsUpdate {

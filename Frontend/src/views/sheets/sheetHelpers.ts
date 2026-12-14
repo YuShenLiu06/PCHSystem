@@ -152,7 +152,10 @@ export function statusTagType(status: RowStatus): 'info' | 'primary' | 'success'
 /**
  * 行状态文案
  */
-export function statusLabel(status: RowStatus): string {
+export function statusLabel(status: RowStatus, mode: number = MODE_LOCK): string {
+  if (mode === MODE_PROGRESS && status !== 'done') {
+    return status === 'claimed' ? '部分交付' : '未交付'
+  }
   if (status === 'claimed') return '认领中'
   if (status === 'done') return '已备齐'
   return '未认领'

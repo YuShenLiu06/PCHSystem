@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
 import { ElMessage } from 'element-plus'
+import PageHeader from '../../components/layout/PageHeader.vue'
+import { confirmAction } from '../../composables/useConfirm'
 import { extractApiError } from '../../utils/error'
 import {
   getConstructionSettings,
@@ -101,6 +103,12 @@ async function addSource(): Promise<void> {
 }
 
 async function removeSource(name: string): Promise<void> {
+  if (!await confirmAction({
+    title: '移除服务器插件',
+    message: `移除「${name}」后，将不再接收它的施工上报。只想暂时停用时，请关闭上报开关。`,
+    confirmText: '移除插件',
+    danger: true,
+  })) return
   try {
     await deleteServerModSource(name)
     ElMessage.success('已移除')
@@ -124,8 +132,6 @@ async function toggleSourceEnabled(name: string, enabled: boolean): Promise<void
   }
 }
 
-// --- 切换某玩家的服务器上报源（暂未上线：管理员强制某玩家走指定上报源，调试用）---
-// 正式管理员后台完善前，UI 默认折叠隐藏（见模板 el-collapse），功能保留可展开使用。
 const switchPlayerUuid = ref('')
 const switchSourceType = ref<'mcdr' | 'server_mod'>('mcdr')
 const switchSourceId = ref('')
@@ -140,18 +146,23 @@ async function doSwitchServer(): Promise<void> {
     ElMessage.warning('请填玩家 UUID')
     return
   }
-  if (switchSourceType.value === 'server_mod' && !switchSourceId.value) {
-    ElMessage.warning('须选一个启用中的插件')
+  const player_uuid = switchPlayerUuid.value.trim()
+  const source_type = switchSourceType.value
+  const source_id = source_type === 'server_mod' ? switchSourceId.value : null
+  if (source_type === 'server_mod' && (!source_id || !enabledPluginNames.value.includes(source_id))) {
+    ElMessage.warning('请选择已启用的插件')
     return
   }
+  const target = source_id ? `服务端模组「${source_id}」` : '官方追踪器'
+  if (!await confirmAction({
+    title: '切换玩家的施工上报源',
+    message: `玩家 ${player_uuid} 将改由「${target}」统计施工，原上报源将不再生效。`,
+    confirmText: '切换上报源',
+  })) return
   switching.value = true
   try {
-    const state = await switchServerSource({
-      player_uuid: switchPlayerUuid.value.trim(),
-      source_type: switchSourceType.value,
-      source_id: switchSourceType.value === 'server_mod' ? switchSourceId.value : null,
-    })
-    ElMessage.success(`已切换：${state.source_type}/${state.source_id ?? '-'}`)
+    await switchServerSource({ player_uuid, source_type, source_id })
+    ElMessage.success(`已切换到${target}`)
     switchPlayerUuid.value = ''
     switchSourceId.value = ''
   } catch (e) {
@@ -177,168 +188,84 @@ onMounted(() => {
 </script>
 
 <template>
-  <div style="max-width: 900px; margin: 0 auto; padding: 16px;">
-    <h2>施工管理</h2>
-
-    <!-- 客户端上报 -->
-    <el-card style="margin-bottom: 16px;">
-      <template #header>客户端上报</template>
-      <div v-loading="settingsLoading" style="display: flex; flex-direction: column; gap: 12px;">
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <span style="width: 240px;">允许玩家客户端 mod</span>
-          <el-switch
-            :model-value="settings?.allow_client_mods ?? true"
-            :loading="savingKey === 'allow_client_mods'"
-            @change="(v: boolean) => toggleSetting('allow_client_mods', v)"
-          />
-        </div>
-        <div style="display: flex; align-items: center; gap: 12px;">
-          <span style="width: 240px;">上报 flush 间隔（秒）</span>
-          <el-input-number v-model="intervalInput" :min="1" :step="5" size="small" />
-          <el-button size="small" :loading="savingKey === 'report_interval_seconds'" @click="saveInterval">保存</el-button>
-        </div>
+  <PageHeader title="施工管理" />
+  <div class="settings">
+    <el-card header="客户端上报" shadow="never" v-loading="settingsLoading">
+      <div class="setting-row">
+        <label for="client-mods">允许玩家客户端模组上报</label>
+        <el-switch id="client-mods" :model-value="settings?.allow_client_mods"
+          :disabled="!settings" :loading="savingKey === 'allow_client_mods'"
+          @change="(v: boolean) => toggleSetting('allow_client_mods', v)" />
+      </div>
+      <div class="setting-row">
+        <label for="interval">上报间隔（秒）</label>
+        <el-input-number id="interval" v-model="intervalInput" :min="1" :step="5" :disabled="!settings" />
+        <el-button :disabled="!settings" :loading="savingKey === 'report_interval_seconds'" @click="saveInterval">保存间隔</el-button>
       </div>
     </el-card>
-
-    <!-- 服务器上报源（插件管理） -->
-    <el-card>
+    <el-card shadow="never">
       <template #header>
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <span>服务器上报源（插件）</span>
-          <span class="pch-note">
-            {{ enabledPluginCount }} / {{ totalPluginCount }} 启用
-          </span>
-        </div>
+        <div class="setting-row">服务器上报源 <span class="pch-note">已启用 {{ enabledPluginCount }} / {{ totalPluginCount }}</span></div>
       </template>
-      <div style="color: #909399; font-size: 12px; margin-bottom: 12px;">
-        服务器上报源以「插件」方式为玩家代报施工进度。官方 MCDR 追踪器为默认插件；下方可登记第三方服务端 mod 插件并逐个启停。
+      <div class="plugin">
+        <div><strong>官方 MCDR 追踪器</strong><p class="pch-note">默认插件</p></div>
+        <el-switch :model-value="officialEnabled" :disabled="!settings" aria-label="官方追踪器上报"
+          :active-text="officialEnabled ? '已启用' : '已停用'" :loading="savingKey === 'official_tracker_enabled'"
+          @change="(v: boolean) => toggleSetting('official_tracker_enabled', v)" />
       </div>
-      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px;">
-        <!-- 官方 MCDR 追踪器：默认插件，不可移除 -->
-        <el-card
-          shadow="hover"
-          class="mod-source-card"
-          :class="{ 'is-disabled': !officialEnabled }"
-          :body-style="{ padding: '14px' }"
-        >
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
-            <div style="min-width: 0; flex: 1;">
-              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                <span style="font-weight: 600; font-size: 14px;">官方 MCDR 追踪器</span>
-                <el-tag size="small" type="warning" effect="plain">默认</el-tag>
-              </div>
-              <div style="color: #909399; font-size: 12px; margin-top: 4px;">服务端内置 · 由 MCDR 插件代报</div>
-            </div>
-            <el-tag size="small" :type="officialEnabled ? 'success' : 'info'" effect="light">
-              {{ officialEnabled ? '启用中' : '已停用' }}
-            </el-tag>
-          </div>
-          <div style="display: flex; align-items: center; gap: 8px; margin-top: 12px;">
-            <el-switch
-              :model-value="officialEnabled"
-              :loading="savingKey === 'official_tracker_enabled'"
-              @change="(v: boolean) => toggleSetting('official_tracker_enabled', v)"
-            />
-            <span style="font-size: 12px; color: #909399;">
-              {{ officialEnabled ? '允许上报' : '已禁用上报' }}
-            </span>
-          </div>
-        </el-card>
-
-        <!-- 第三方服务端 mod 插件 -->
-        <el-card
-          v-for="src in modSources"
-          :key="src.name"
-          shadow="hover"
-          class="mod-source-card"
-          :class="{ 'is-disabled': !src.enabled }"
-          :body-style="{ padding: '14px' }"
-        >
-          <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;">
-            <div style="min-width: 0; flex: 1;">
-              <div style="font-weight: 600; font-size: 14px; word-break: break-all;">{{ src.name }}</div>
-              <div
-                v-if="src.notes"
-                style="color: #909399; font-size: 12px; margin-top: 4px; word-break: break-all;"
-              >
-                {{ src.notes }}
-              </div>
-            </div>
-            <el-tag size="small" :type="src.enabled ? 'success' : 'info'" effect="light">
-              {{ src.enabled ? '启用中' : '已停用' }}
-            </el-tag>
-          </div>
-          <div style="display: flex; align-items: center; justify-content: space-between; margin-top: 12px;">
-            <div style="display: flex; align-items: center; gap: 8px;">
-              <el-switch
-                :model-value="src.enabled"
-                :loading="togglingName === src.name"
-                @change="(v: boolean) => toggleSourceEnabled(src.name, v)"
-              />
-              <span style="font-size: 12px; color: #909399;">
-                {{ src.enabled ? '允许上报' : '已禁用上报' }}
-              </span>
-            </div>
-            <el-button size="small" type="danger" link @click="removeSource(src.name)">移除</el-button>
-          </div>
-          <div style="color: #c0c4cc; font-size: 11px; margin-top: 8px;">
-            登记 {{ formatApprovedAt(src.approved_at) }}
-          </div>
-        </el-card>
-      </div>
-
-      <el-divider />
-      <div style="display: flex; gap: 8px;">
-        <el-input v-model="newName" placeholder="插件名（唯一标识）" style="width: 220px;" />
-        <el-input v-model="newNotes" placeholder="备注（可选）" style="width: 260px;" />
-        <el-button type="primary" :loading="adding" @click="addSource">登记插件</el-button>
-      </div>
-    </el-card>
-
-    <!-- 高级：切换某玩家的服务器上报源（暂未上线，默认折叠隐藏，功能保留） -->
-    <el-collapse style="margin-top: 16px;">
-      <el-collapse-item name="switch-server">
-        <template #title>
-          <span style="font-weight: 600;">切换某玩家的服务器上报源</span>
-          <el-tag size="small" type="info" effect="plain" style="margin-left: 8px;">暂未上线</el-tag>
-        </template>
-        <div style="color: #909399; font-size: 12px; margin-bottom: 12px;">
-          强制某玩家走指定服务器上报源（调试用）。正式管理员后台完善前默认折叠；server_mod 须选启用中的插件。
+      <div v-for="src in modSources" :key="src.name" class="plugin">
+        <div>
+          <strong>{{ src.name }}</strong>
+          <p v-if="src.notes">{{ src.notes }}</p>
+          <p class="pch-note">登记于 {{ formatApprovedAt(src.approved_at) }}</p>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 12px;">
-          <el-input v-model="switchPlayerUuid" placeholder="玩家 UUID" style="width: 420px;" />
-          <div style="display: flex; gap: 12px; align-items: center;">
+        <el-switch :model-value="src.enabled" :aria-label="src.name + ' 上报'" :active-text="src.enabled ? '已启用' : '已停用'"
+          :loading="togglingName === src.name" @change="(v: boolean) => toggleSourceEnabled(src.name, v)" />
+        <el-button type="danger" text :aria-label="'移除插件 ' + src.name" @click="removeSource(src.name)">移除</el-button>
+      </div>
+      <el-form label-position="top" class="register" @submit.prevent="addSource">
+        <el-form-item label="插件名"><el-input v-model="newName" /></el-form-item>
+        <el-form-item label="备注（可选）"><el-input v-model="newNotes" /></el-form-item>
+        <el-button type="primary" native-type="submit" :disabled="!newName.trim()" :loading="adding">登记插件</el-button>
+      </el-form>
+    </el-card>
+    <el-collapse>
+      <el-collapse-item name="switch-server" title="切换玩家的施工上报源">
+        <el-form label-position="top" @submit.prevent="doSwitchServer">
+          <el-form-item label="玩家 UUID"><el-input v-model="switchPlayerUuid" /></el-form-item>
+          <el-form-item label="上报源">
             <el-radio-group v-model="switchSourceType">
-              <el-radio value="mcdr">官方追踪器（mcdr）</el-radio>
-              <el-radio value="server_mod">服务端 mod</el-radio>
+              <el-radio value="mcdr">官方追踪器</el-radio>
+              <el-radio value="server_mod">服务端模组</el-radio>
             </el-radio-group>
-            <el-select
-              v-if="switchSourceType === 'server_mod'"
-              v-model="switchSourceId"
-              placeholder="选启用中的插件"
-              style="width: 220px;"
-            >
+          </el-form-item>
+          <el-form-item v-if="switchSourceType === 'server_mod'" label="已启用的插件">
+            <el-select v-model="switchSourceId" placeholder="选择插件">
               <el-option v-for="n in enabledPluginNames" :key="n" :label="n" :value="n" />
             </el-select>
-          </div>
-          <el-button type="primary" :loading="switching" style="width: fit-content;" @click="doSwitchServer">切换</el-button>
-        </div>
+          </el-form-item>
+          <el-button native-type="submit" :loading="switching">核对切换</el-button>
+        </el-form>
       </el-collapse-item>
     </el-collapse>
   </div>
 </template>
 
 <style scoped>
-.mod-source-card {
-  transition:
-    opacity 0.2s,
-    transform 0.2s;
-}
-.mod-source-card.is-disabled {
-  opacity: 0.6;
-  background: #fafafa;
-}
-.mod-source-card.is-disabled :deep(.el-card__body) {
-  background: #fafafa;
+.settings { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
+.setting-row, .plugin, .register { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.setting-row { justify-content: space-between; }
+.setting-row + .setting-row { margin-top: 16px; }
+.setting-row label { flex: 1 1 160px; }
+.plugin { padding: 12px 0; border-bottom: 1px solid var(--pch-hairline); }
+.plugin:first-child { padding-top: 0; }
+.plugin > div:first-child { flex: 1 1 240px; overflow-wrap: anywhere; }
+.register { align-items: end; margin-top: 16px; }
+.register .el-form-item { flex: 1 1 240px; margin: 0; }
+.el-collapse .el-form { max-width: 480px; padding: 12px; }
+@media (max-width: 640px) {
+  .register, .setting-row + .setting-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .plugin > div:first-child { flex-basis: 100%; }
+  .plugin .el-button { margin-left: auto; }
 }
 </style>

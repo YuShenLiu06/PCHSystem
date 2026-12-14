@@ -16,6 +16,13 @@ import {
 } from '../sheetHelpers'
 
 describe('sheetHelpers', () => {
+  it('进度模式展示交付状态，锁定模式展示认领状态', () => {
+    expect(statusLabel('open', MODE_PROGRESS)).toBe('未交付')
+    expect(statusLabel('claimed', MODE_PROGRESS)).toBe('部分交付')
+    expect(statusLabel('claimed', MODE_LOCK)).toBe('认领中')
+    expect(statusLabel('done', MODE_PROGRESS)).toBe('已备齐')
+  })
+
   // ============================================================================
   // rowEqual
   // ============================================================================
