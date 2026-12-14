@@ -79,6 +79,8 @@ class Settings(BaseSettings):
     worldmap_version_retention_count: int = 20
     worldmap_version_retention_days: int = 30
     worldmap_gc_interval_hours: int = 24
+    # 多进程渲染 worker 上限：0 = 自动取 min(4, max(1, cpu_count // 2))，显式正整数夹在 [1, 8]
+    worldmap_render_workers: int = 0
     # 可选：仅加载静态 TemplateSection 覆盖文案（产品/运营改 header/footer 不动代码）。
     # 空串 = 不加载；目录不存在时 loader 静默返空。
     markdown_fragments_dir: str = ""
