@@ -34,7 +34,7 @@ html:root {
   --el-text-color-primary: var(--pch-text-strong);
   --el-text-color-regular: var(--pch-text);
   --el-text-color-secondary: var(--pch-text-muted);
-  --el-text-color-placeholder: var(--pch-gray-3);
+  --el-text-color-placeholder: var(--pch-text-muted);
   --el-text-color-disabled: var(--pch-gray-4);
 
   /* 背景与边框 */
@@ -125,7 +125,7 @@ html:root[data-theme='light'] {
 /* 实心 primary 按钮：绿底配反色文字（比 EP 默认白更精确）。
    plain 按钮不加此覆盖——走 EP 默认 --el-button-text-color = --el-color-primary = --pch-accent，
    暗色模式绿字 on 深绿底、亮色模式深绿字 on 浅绿底，两个模式均可读。 */
-.el-button--primary:not(.is-plain) {
+:is(.el-button--primary, .el-button--danger):not(.is-plain, .is-link, .is-text) {
   color: var(--pch-text-invert);
 }
 
@@ -252,4 +252,79 @@ html:root[data-theme='light'] {
 .el-skeleton {
   --el-skeleton-color: var(--pch-bg-raised);
   --el-skeleton-to-color: var(--pch-hairline-light);
+}
+
+.el-button--primary:is(.is-link, .is-text) {
+  color: var(--pch-accent);
+}
+
+.el-alert.is-light .el-alert__description,
+.el-tag:is(.el-tag--warning, .el-tag--info):not(.el-tag--dark),
+.el-button--warning.is-plain:not(.is-disabled) {
+  color: var(--pch-text);
+}
+
+.el-alert.is-light,
+.el-tag.el-tag--info:not(.el-tag--dark) {
+  background-color: var(--pch-bg-raised);
+}
+
+.el-tag.el-tag--warning:not(.el-tag--dark),
+.el-button--warning.is-plain:not(.is-disabled) {
+  background-color: var(--pch-dirt-soft);
+  border-color: var(--pch-dirt);
+}
+
+.el-button--warning.is-plain:not(.is-disabled):hover {
+  border-color: var(--pch-text);
+}
+
+.el-message-box__message {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.el-message-box,
+.el-dialog {
+  max-width: calc(100vw - 32px);
+}
+
+.el-pagination {
+  flex-wrap: wrap;
+  row-gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.el-pagination .el-pager li:focus-visible,
+.el-table button:focus-visible,
+.el-button:focus-visible {
+  outline: 2px solid var(--pch-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .el-dialog {
+    --el-dialog-margin-top: 4vh;
+    display: flex;
+    flex-direction: column;
+    max-height: 92vh;
+    max-height: 92dvh;
+  }
+  .el-dialog__body {
+    overflow-y: auto;
+    min-height: 0;
+  }
+  .el-dialog__footer .el-button {
+    min-height: 40px;
+  }
+  .el-message-box {
+    max-height: 92dvh;
+    overflow-y: auto;
+  }
+  .el-pagination {
+    justify-content: center;
+  }
+  .el-pagination .el-pagination__jump {
+    margin-left: 0;
+  }
 }

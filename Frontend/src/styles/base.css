@@ -38,13 +38,13 @@ h4 {
   margin: 0;
   color: var(--pch-text-strong);
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: normal;
   line-height: 1.25;
 }
 
 h1 {
   font-size: var(--pch-text-xl);
-  font-weight: 700;
+  font-weight: 600;
 }
 h2 {
   font-size: var(--pch-text-md);
@@ -89,17 +89,18 @@ kbd {
 .pch-skip-link {
   position: absolute;
   left: var(--pch-space-3);
-  top: -100px;
+  top: var(--pch-space-3);
+  transform: translateY(-200%);
   z-index: 3000;
   padding: var(--pch-space-2) var(--pch-space-3);
   background-color: var(--pch-bg-raised);
   border: 1px solid var(--pch-accent);
   border-radius: var(--pch-radius-md);
-  transition: top var(--pch-dur-fast) var(--pch-ease);
+  transition: transform var(--pch-dur-fast) var(--pch-ease);
 }
 
 .pch-skip-link:focus {
-  top: var(--pch-space-3);
+  transform: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -256,9 +257,9 @@ kbd {
 }
 
 .pch-qty__unit {
-  opacity: 0.55;
+  color: var(--pch-text-muted);
   margin-right: 0.28em;
-  font-size: 0.88em;
+  font-size: var(--pch-text-xs);
 }
 
 .pch-qty__unit:last-child {
@@ -267,7 +268,7 @@ kbd {
 
 /* 次要位（组/个）弱化，让主量级先被读到 */
 .pch-qty__seg--minor {
-  opacity: 0.72;
+  color: var(--pch-text);
 }
 
 .pch-qty--muted {
