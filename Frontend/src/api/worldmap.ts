@@ -209,6 +209,33 @@ export async function listWorldTiles(dimKey: string, z: number): Promise<TileLis
   return data
 }
 
+const TILE_CACHE_NAME = 'pch-worldmap-tiles-v1'
+
+function buildTileCacheUrl(
+  dimKey: string,
+  z: number,
+  tx: number,
+  ty: number,
+  versionNo?: number,
+  contentHash?: string,
+): string | null {
+  if (!contentHash && versionNo === undefined) return null
+  const q = new URLSearchParams()
+  if (versionNo !== undefined) q.set('version', String(versionNo))
+  if (contentHash) q.set('h', contentHash)
+  const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : 'https://pch.local'
+  return `${origin}/api/v1/map/worlds/${encodeURIComponent(dimKey)}/tiles/${z}/${tx}/${ty}.png?${q.toString()}`
+}
+
+async function openTileCache(): Promise<Cache | null> {
+  try {
+    if (typeof caches === 'undefined') return null
+    return await caches.open(TILE_CACHE_NAME)
+  } catch {
+    return null
+  }
+}
+
 export async function fetchTileBlob(
   dimKey: string,
   z: number,
@@ -217,6 +244,17 @@ export async function fetchTileBlob(
   versionNo?: number,
   contentHash?: string,
 ): Promise<Blob> {
+  const cacheUrl = buildTileCacheUrl(dimKey, z, tx, ty, versionNo, contentHash)
+  const tileCache = cacheUrl ? await openTileCache() : null
+  if (tileCache && cacheUrl) {
+    try {
+      const hit = await tileCache.match(cacheUrl)
+      if (hit) return await hit.blob()
+    } catch {
+      // 忽略本地 Cache Storage 读取异常，回退网络拉取
+    }
+  }
+
   const params: Record<string, string | number> = {}
   if (versionNo !== undefined) params.version = versionNo
   if (contentHash) params.h = contentHash
@@ -228,6 +266,17 @@ export async function fetchTileBlob(
       responseType: 'blob',
     },
   )
+
+  if (tileCache && cacheUrl && typeof Response !== 'undefined') {
+    void tileCache
+      .put(
+        cacheUrl,
+        new Response(data, {
+          headers: { 'Content-Type': data.type || 'image/webp' },
+        }),
+      )
+      .catch(() => {})
+  }
   return data
 }
 
