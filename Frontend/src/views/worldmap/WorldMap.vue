@@ -87,7 +87,10 @@ const lastViewport = ref<{
   z: PyramidZoom
   detailLevel: MapDetailLevel
 } | null>(null)
-const loadedZoomLevels = new Set<string>()
+// 同维度刷新只让旧索引失效，继续展现已有图像直到新索引到达。
+const loadedZoomLevels = new Set<PyramidZoom>()
+let indexGeneration = 0
+let overviewRequest = 0
 
 // 标点弹窗表单
 const wpDialogOpen = ref(false)
@@ -151,7 +154,7 @@ function isCurrentSettingsSession(session: number): boolean {
 const renderingNow = ref(false)
 const renderProgress = ref<RenderProgress | null>(null)
 let renderPollTimer: number | null = null
-let lastPolledDoneTiles = 0
+let pollGeneration = 0
 
 const renderProgressPercent = computed(() => {
   const p = renderProgress.value
@@ -293,24 +296,27 @@ function centerCameraOnDimension(dim: DimensionSummary | null): void {
 }
 
 /** 按需懒加载指定缩放层的瓦片索引（避免首屏全量拉 5 层） */
-async function ensureZoomLevelIndexed(dimKey: string, z: PyramidZoom, force = false): Promise<void> {
-  const token = `${dimKey}:${z}`
-  if (!force && loadedZoomLevels.has(token)) return
-  loadedZoomLevels.add(token)
+async function ensureZoomLevelIndexed(dimKey: string, z: PyramidZoom): Promise<void> {
+  if (loadedZoomLevels.has(z)) return
+  loadedZoomLevels.add(z)
+  const generation = indexGeneration
   try {
     const res = await listWorldTiles(dimKey, z)
-    if (dimKey !== currentDim.value) return
+    if (generation !== indexGeneration || dimKey !== currentDim.value) return
     tilesByZoom.value = { ...tilesByZoom.value, [z]: res.tiles }
   } catch {
-    loadedZoomLevels.delete(token)
+    if (generation === indexGeneration) loadedZoomLevels.delete(z)
   }
 }
 
-async function loadTilesForDimension(dimKey: string): Promise<void> {
+async function loadTilesForDimension(dimKey: string, manual = false): Promise<void> {
+  indexGeneration++
   loadedZoomLevels.clear()
-  tilesByZoom.value = {}
   const activeZ = selectPyramidZoom(camera.value.pxPerBlock)
-  await ensureZoomLevelIndexed(dimKey, activeZ, true)
+  const requests = [ensureZoomLevelIndexed(dimKey, activeZ)]
+  // z-2 到 z-4 在收尾时统一生成。用户在远景点刷新时，可用每批已提交的 z-1 补图。
+  if (manual && activeZ <= -2) requests.push(ensureZoomLevelIndexed(dimKey, -1))
+  await Promise.all(requests)
 }
 
 async function loadWaypointsForDimension(dimKey: string): Promise<void> {
@@ -319,7 +325,9 @@ async function loadWaypointsForDimension(dimKey: string): Promise<void> {
 }
 
 async function loadVersionsForDimension(dimKey: string): Promise<void> {
-  versions.value = await listTileVersions(dimKey, { z: 0, limit: 50 })
+  const generation = indexGeneration
+  const items = await listTileVersions(dimKey, { z: 0, limit: 50 })
+  if (generation === indexGeneration && dimKey === currentDim.value) versions.value = items
 }
 
 async function loadViewportChunks(): Promise<void> {
@@ -328,12 +336,14 @@ async function loadViewportChunks(): Promise<void> {
   // 远景（tile / overview LOD）不发逐区块查询，直接复用当前层瓦片索引，省流量与 DB 压力
   if (bounds.detailLevel !== 'chunk') return
   try {
+    const generation = indexGeneration
     const list = await getChunksMeta(currentDim.value, {
       min_cx: bounds.min_cx,
       max_cx: bounds.max_cx,
       min_cz: bounds.min_cz,
       max_cz: bounds.max_cz,
     })
+    if (generation !== indexGeneration || bounds !== lastViewport.value) return
     const next = new Map<string, ChunkAttribution>()
     for (const c of list) {
       next.set(chunkKey(c.cx, c.cz), c)
@@ -344,31 +354,37 @@ async function loadViewportChunks(): Promise<void> {
   }
 }
 
-async function loadAll(recenter = false): Promise<void> {
+let pendingMapLoad: Promise<void> | undefined
+function loadAll(manual = false): Promise<void> {
+  pendingMapLoad = loadMap(manual)
+  return pendingMapLoad
+}
+
+async function loadMap(manual: boolean): Promise<void> {
+  const request = ++overviewRequest
   loading.value = true
   try {
     const ov = await getWorldsOverview()
+    if (request !== overviewRequest) return
     overview.value = ov
     if (
       ov.dimensions.length > 0 &&
       !ov.dimensions.some((d) => d.dimension_key === currentDim.value)
     ) {
       currentDim.value = ov.dimensions[0].dimension_key
+      return // 维度监听器负责加载
     }
 
     await Promise.all([
-      loadTilesForDimension(currentDim.value),
+      loadTilesForDimension(currentDim.value, manual),
       loadWaypointsForDimension(currentDim.value),
       loadVersionsForDimension(currentDim.value),
     ])
-    if (recenter) {
-      centerCameraOnDimension(currentDimSummary.value)
-    }
-    await loadViewportChunks()
+    if (request === overviewRequest) await loadViewportChunks()
   } catch {
-    ElMessage.error('加载全服地图数据失败')
+    if (request === overviewRequest) ElMessage.error('加载全服地图数据失败')
   } finally {
-    loading.value = false
+    if (request === overviewRequest) loading.value = false
   }
 }
 
@@ -380,8 +396,13 @@ function onViewportChange(bounds: {
   z: PyramidZoom
   detailLevel: MapDetailLevel
 }): void {
-  lastViewport.value = bounds
   void ensureZoomLevelIndexed(currentDim.value, bounds.z)
+  // 工具栏换行也会触发 ResizeObserver。查询范围没变时复用当前请求和数据。
+  const prev = lastViewport.value
+  if (prev && prev.z === bounds.z && prev.detailLevel === bounds.detailLevel &&
+      prev.min_cx === bounds.min_cx && prev.max_cx === bounds.max_cx &&
+      prev.min_cz === bounds.min_cz && prev.max_cz === bounds.max_cz) return
+  lastViewport.value = bounds
   if (bounds.detailLevel === 'chunk') {
     void loadViewportChunks()
   }
@@ -630,7 +651,7 @@ async function handleRollback(ver: TileVersionEntry): Promise<void> {
     )
     previewVersion.value = null
     ElMessage.success(`已回滚至 v${res.rolled_back_to_version_no}（新版本 v${res.new_version_no}）`)
-    await loadAll(false)
+    await loadAll()
   } catch {
     ElMessage.error('回滚失败')
   }
@@ -662,7 +683,7 @@ async function saveMapSettings(): Promise<void> {
     const saved = await updateMapSettings({ ...settingsForm })
     if (isCurrentSettingsSession(session)) applySettings(saved)
     ElMessage.success('定时覆盖与版本清理设置已更新')
-    await loadAll(false)
+    await loadAll()
   } catch {
     ElMessage.error('更新设置失败')
   } finally {
@@ -696,7 +717,7 @@ async function runManualGc(): Promise<void> {
     ElMessage.success(
       `清理完成：裁剪 ${res.versions_pruned} 个过期版本，删除 ${res.files_deleted} 个文件，释放 ${formatBytes(res.bytes_freed)}`,
     )
-    await loadAll(false)
+    await loadAll()
     if (isCurrentSettingsSession(session)) {
       const resp = await getMapSettings().catch(() => null)
       if (!isCurrentSettingsSession(session)) return
@@ -711,35 +732,51 @@ async function runManualGc(): Promise<void> {
 }
 
 function stopRenderPoll(): void {
+  pollGeneration++
   if (renderPollTimer !== null) {
-    window.clearInterval(renderPollTimer)
+    window.clearTimeout(renderPollTimer)
     renderPollTimer = null
   }
 }
 
-async function pollRenderProgressOnce(): Promise<void> {
-  if (!isAdmin.value) return
+async function syncAfterRender(generation: number): Promise<void> {
+  // 任务结束可能撞上首次加载或用户手动刷新，先让它完成，避免覆盖较新的结果。
+  const request = overviewRequest
+  await pendingMapLoad
+  if (request !== overviewRequest || generation !== pollGeneration) return
+  // 一次任务可能跨维度。只同步当前维度发生变化的地图数据，不动标点、视角和设置草稿。
+  const ov = await getWorldsOverview()
+  if (request !== overviewRequest || generation !== pollGeneration) return
+  const previousRevision = currentDimSummary.value?.head_revision
+  overview.value = ov
+  if (currentDimSummary.value?.head_revision === previousRevision) return
+  const dimKey = currentDim.value
+  await Promise.all([
+    loadTilesForDimension(dimKey),
+    loadVersionsForDimension(dimKey),
+    loadViewportChunks(),
+  ])
+}
+
+async function pollRenderProgressOnce(generation: number): Promise<void> {
+  if (!isAdmin.value || generation !== pollGeneration) return
   try {
     const prog = await getRenderProgress()
+    if (generation !== pollGeneration) return
+    const wasRunning = renderingNow.value
     renderProgress.value = prog
     renderingNow.value = prog.running
-    if (prog.running) {
-      if (prog.done_tiles > lastPolledDoneTiles && prog.done_tiles - lastPolledDoneTiles >= 16) {
-        lastPolledDoneTiles = prog.done_tiles
-        void loadAll(false)
-      }
-      return
-    }
-    stopRenderPoll()
+    // 轮询只更新进度。初次进页面时也不重放上一轮任务的完成提示。
+    if (prog.running || !wasRunning) return
     if (prog.phase === 'completed') {
       ElMessage.success(
         `渲染完成：处理 ${prog.chunks_processed} 区块，更新 ${prog.tiles_updated} 瓦片，新版本 +${prog.new_versions_created}`,
       )
-      await loadAll(false)
-      if (settingsDialogOpen.value) {
+      await syncAfterRender(generation)
+      if (generation === pollGeneration && settingsDialogOpen.value) {
         const session = settingsSession
         const resp = await getMapSettings()
-        if (!isCurrentSettingsSession(session)) return
+        if (generation !== pollGeneration || !isCurrentSettingsSession(session)) return
         recentRuns.value = resp.recent_runs
         storageStats.value = resp.storage_stats
       }
@@ -747,16 +784,13 @@ async function pollRenderProgressOnce(): Promise<void> {
       ElMessage.error(prog.error_message || '服务器渲染失败')
     }
   } catch {
-    // 轮询瞬态失败忽略，等待下一次
+    // 瞬态失败保留已显示的地图和进度。
+  } finally {
+    // 上一次响应返回后再计时，避免慢请求重叠、完成后又显示过期进度。
+    if (generation === pollGeneration && renderingNow.value) {
+      renderPollTimer = window.setTimeout(() => void pollRenderProgressOnce(generation), 1500)
+    }
   }
-}
-
-function startRenderPoll(): void {
-  stopRenderPoll()
-  lastPolledDoneTiles = renderProgress.value?.done_tiles ?? 0
-  renderPollTimer = window.setInterval(() => {
-    void pollRenderProgressOnce()
-  }, 1500)
 }
 
 async function runManualRender(): Promise<void> {
@@ -770,6 +804,8 @@ async function runManualRender(): Promise<void> {
     confirmText: `渲染${name}`,
   }))) return
   if (dimension !== currentDim.value || renderingNow.value) return
+  stopRenderPoll()
+  const generation = pollGeneration
   renderingNow.value = true
   try {
     await triggerRenderNow({
@@ -778,6 +814,7 @@ async function runManualRender(): Promise<void> {
       discover_from_world: discoverFromWorld,
       background: true,
     })
+    if (generation !== pollGeneration) return
     renderProgress.value = {
       running: true,
       phase: 'scanning',
@@ -791,8 +828,7 @@ async function runManualRender(): Promise<void> {
       finished_at: null,
       error_message: null,
     }
-    startRenderPoll()
-    void pollRenderProgressOnce()
+    void pollRenderProgressOnce(generation)
   } catch (e: unknown) {
     renderingNow.value = false
     ElMessage.error(extractApiError(e) ?? '触发服务器渲染失败')
@@ -800,14 +836,16 @@ async function runManualRender(): Promise<void> {
 }
 
 watch(currentDim, async () => {
+  camera.value = { centerX: 0, centerZ: 0, pxPerBlock: 2 }
   previewVersion.value = null
+  tilesByZoom.value = {}
+  chunkMetaMap.value = new Map()
+  lastViewport.value = null
   await Promise.all([
     loadTilesForDimension(currentDim.value),
     loadWaypointsForDimension(currentDim.value),
     loadVersionsForDimension(currentDim.value),
   ])
-  centerCameraOnDimension(currentDimSummary.value)
-  await loadViewportChunks()
 })
 
 function onViewportMediaChange(e: MediaQueryListEvent): void {
@@ -824,22 +862,14 @@ onMounted(() => {
     isMobile.value = mobileMediaQueryList.matches
     mobileMediaQueryList.addEventListener('change', onViewportMediaChange)
   }
-  void loadAll(true)
-  if (isAdmin.value) {
-    void getRenderProgress()
-      .then((prog) => {
-        if (prog.running) {
-          renderProgress.value = prog
-          renderingNow.value = true
-          startRenderPoll()
-        }
-      })
-      .catch(() => {})
-  }
+  void loadAll()
+  void pollRenderProgressOnce(pollGeneration)
 })
 
 onBeforeUnmount(() => {
   endSettingsSession()
+  overviewRequest++
+  indexGeneration++
   mobileMediaQueryList?.removeEventListener('change', onViewportMediaChange)
   stopRenderPoll()
 })
@@ -900,7 +930,7 @@ onBeforeUnmount(() => {
         <el-button size="small" @click="centerCameraOnDimension(currentDimSummary)">
           居中
         </el-button>
-        <el-button size="small" :loading="loading" @click="loadAll(false)">刷新</el-button>
+        <el-button size="small" :loading="loading" data-testid="btn-refresh" @click="loadAll(true)">刷新</el-button>
         <el-button
           v-if="isAdmin"
           size="small"
@@ -1077,7 +1107,7 @@ onBeforeUnmount(() => {
               class="wm-mobile-tool-item"
               :disabled="loading"
               data-testid="btn-mobile-refresh"
-              @click="mobileToolsOpen = false; loadAll(false)"
+              @click="mobileToolsOpen = false; loadAll(true)"
             >
               <span>{{ loading ? '正在刷新…' : '刷新地图数据' }}</span>
             </button>
@@ -1626,6 +1656,7 @@ onBeforeUnmount(() => {
 
 .wm-render-progress-pill__label {
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 .wm-manual-progress {

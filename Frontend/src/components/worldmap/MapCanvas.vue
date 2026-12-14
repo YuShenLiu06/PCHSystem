@@ -74,6 +74,7 @@ const viewHeight = ref(600)
 // 瓦片位图缓存（按 dim:z:tx:ty:hash:ver 缓存；组件卸载或驱逐时主动 close 防泄漏）
 interface CachedBitmap {
   bitmap: ImageBitmap
+  revision: number
   dim: string
   z: number
   tx: number
@@ -82,13 +83,17 @@ interface CachedBitmap {
 const bitmapCache = new Map<string, CachedBitmap>()
 // 按坐标索引最近一次已渲染的瓦片 cacheKey（Stale-While-Revalidate：版本变更时先画旧版垫底）
 const latestByCoord = new Map<string, string>()
-const inflightTiles = new Set<string>()
+// 切走再切回同一维度时，即使缓存键相同，也只接纳本轮请求的结果。
+const inflightTiles = new Map<string, TileFetchTask>()
 const failedTilesUntil = new Map<string, number>()
 const MAX_CACHED_TILES = 600
 const HARD_MAX_CACHED_TILES = 1200
 const FAILED_TILE_COOLDOWN_MS = 5000
 const MAX_CONCURRENT_TILE_FETCHES = 6
-let lastVisibleTileCount = 0
+// 切换维度后，上一维度未结束的请求也计入并发上限。
+let activeFetchCount = 0
+// 主层和远景补图共用一份可见坐标集合，加载和驱逐使用相同的预算。
+const visibleCoords = new Set<string>()
 
 interface TileFetchTask {
   key: string
@@ -102,14 +107,6 @@ interface TileFetchTask {
 
 const pendingTileQueue = new Map<string, TileFetchTask>()
 let isUnmounted = false
-let latestViewport: {
-  dim: string
-  z: number
-  minTx: number
-  maxTx: number
-  minTy: number
-  maxTy: number
-} | null = null
 
 // 多指手势状态：支持单指平移、双指捏合缩放 + 同步平移、2→1 指无缝交接与双击放大
 const activePointers = new Map<number, ScreenPoint>()
@@ -155,6 +152,30 @@ const tileMapsByZoom = computed<Record<number, Map<string, TileEntry>>>(() => {
     out[zNum] = map
   }
   return out
+})
+
+// 只有索引、视角或预览状态变化时才计算候选，单张图片解码完成不触发重新排序。
+const overlayTiles = computed(() => {
+  const z = activeZoom.value
+  const children = props.tilesByZoom[-1]
+  if (z > -2 || props.previewVersion || !children?.length) return []
+  // 尚未加载远景索引不代表父图缺失，等索引返回后再决定需要哪些补图。
+  const parents = tileMapsByZoom.value[z]
+  if (!parents) return []
+  const w = viewWidth.value
+  const h = viewHeight.value
+  const tl = screenToWorld(0, 0, props.camera, w, h)
+  const br = screenToWorld(w, h, props.camera, w, h)
+  const span = tileWorldSpan(-1)
+  const ratio = tileWorldSpan(z) / span
+  return children
+    .filter(({ tx, ty }) => tx * span < br.bx && (tx + 1) * span > tl.bx &&
+      ty * span < br.bz && (ty + 1) * span > tl.bz)
+    .sort((a, b) => b.revision - a.revision)
+    .map((child) => ({
+      child,
+      parent: parents.get(tileKey(z, Math.floor(child.tx / ratio), Math.floor(child.ty / ratio))),
+    }))
 })
 
 // 当前缩放层的瓦片索引 Map
@@ -230,18 +251,6 @@ function touchBitmap(key: string, item: CachedBitmap): CachedBitmap {
   return item
 }
 
-function isCoordInLatestViewport(item: CachedBitmap): boolean {
-  if (!latestViewport) return false
-  return (
-    item.dim === latestViewport.dim &&
-    item.z === latestViewport.z &&
-    item.tx >= latestViewport.minTx &&
-    item.tx <= latestViewport.maxTx &&
-    item.ty >= latestViewport.minTy &&
-    item.ty <= latestViewport.maxTy
-  )
-}
-
 function evictEntry(key: string): void {
   const item = bitmapCache.get(key)
   if (!item) return
@@ -256,13 +265,13 @@ function evictEntry(key: string): void {
 function evictIfNeeded(): void {
   const effectiveCap = Math.min(
     HARD_MAX_CACHED_TILES,
-    Math.max(MAX_CACHED_TILES, lastVisibleTileCount),
+    Math.max(MAX_CACHED_TILES, visibleCoords.size),
   )
   if (bitmapCache.size <= effectiveCap) return
   // 第一轮优先驱逐视口外的旧瓦片，避免当前视口内发生缓存抖动
   for (const [k, item] of bitmapCache.entries()) {
     if (bitmapCache.size <= effectiveCap) return
-    if (!isCoordInLatestViewport(item)) {
+    if (!visibleCoords.has(coordKey(item.dim, item.z, item.tx, item.ty))) {
       evictEntry(k)
     }
   }
@@ -274,27 +283,22 @@ function evictIfNeeded(): void {
 }
 
 function isTaskStillCurrent(task: TileFetchTask): boolean {
-  if (task.versionNo !== undefined) return true
-  if (!task.contentHash) return true
+  if (task.dim !== props.dimensionKey) return false
   const currentEntry = tileMapsByZoom.value[task.z]?.get(tileKey(task.z, task.tx, task.ty))
-  return currentEntry?.content_hash === task.contentHash
+  if (!currentEntry) return false
+  if (task.versionNo === undefined) return currentEntry.content_hash === task.contentHash
+  const preview = props.previewVersion
+  return preview?.dimension_key === task.dim && preview.z === task.z &&
+    preview.tx === task.tx && preview.ty === task.ty && preview.version_no === task.versionNo
 }
 
-function isTileStillVisible(task: TileFetchTask): boolean {
-  if (!latestViewport) return false
-  return (
-    task.dim === latestViewport.dim &&
-    task.z === latestViewport.z &&
-    task.tx >= latestViewport.minTx &&
-    task.tx <= latestViewport.maxTx &&
-    task.ty >= latestViewport.minTy &&
-    task.ty <= latestViewport.maxTy
-  )
+function isActiveRequest(task: TileFetchTask): boolean {
+  return !isUnmounted && inflightTiles.get(task.key) === task && isTaskStillCurrent(task)
 }
 
 function drainTileQueue(): void {
   if (isUnmounted) return
-  while (inflightTiles.size < MAX_CONCURRENT_TILE_FETCHES && pendingTileQueue.size > 0) {
+  while (activeFetchCount < MAX_CONCURRENT_TILE_FETCHES && pendingTileQueue.size > 0) {
     const firstEntry = pendingTileQueue.entries().next().value as
       | [string, TileFetchTask]
       | undefined
@@ -303,12 +307,13 @@ function drainTileQueue(): void {
     pendingTileQueue.delete(key)
 
     if (bitmapCache.has(key) || inflightTiles.has(key)) continue
-    if (!isTileStillVisible(task)) continue
+    if (!visibleCoords.has(coordKey(task.dim, task.z, task.tx, task.ty))) continue
     if (!isTaskStillCurrent(task)) continue
     const cooldownUntil = failedTilesUntil.get(key)
     if (cooldownUntil !== undefined && Date.now() < cooldownUntil) continue
 
-    inflightTiles.add(key)
+    activeFetchCount++
+    inflightTiles.set(key, task)
     void (async () => {
       try {
         const blob = await fetchTileBlob(
@@ -319,21 +324,23 @@ function drainTileQueue(): void {
           task.versionNo,
           task.contentHash,
         )
-        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) return
+        if (!isActiveRequest(task)) return
         let bitmap: ImageBitmap
         try {
           bitmap = await createImageBitmap(blob)
         } catch (decodeErr) {
+          if (!isActiveRequest(task)) return
           // 缓存中若落盘了损坏图片，主动清除对应 Cache Storage 条目实现自愈
           void evictTileCache(task.dim, task.z, task.tx, task.ty, task.versionNo, task.contentHash)
           throw decodeErr
         }
-        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) {
+        if (!isActiveRequest(task)) {
           bitmap.close()
           return
         }
         failedTilesUntil.delete(key)
-        bitmapCache.set(key, { bitmap, dim: task.dim, z: task.z, tx: task.tx, ty: task.ty })
+        const revision = tileMapsByZoom.value[task.z].get(tileKey(task.z, task.tx, task.ty))!.revision
+        bitmapCache.set(key, { bitmap, revision, dim: task.dim, z: task.z, tx: task.tx, ty: task.ty })
         // 非历史版本预览时更新坐标最新位图指针，并释放被替代的旧版位图
         if (task.versionNo === undefined) {
           const cKey = coordKey(task.dim, task.z, task.tx, task.ty)
@@ -349,11 +356,12 @@ function drainTileQueue(): void {
         scheduleDraw()
       } catch {
         // 失败后短暂退避，防止 401/404/断网时随鼠标移动疯狂重发请求
-        if (!isUnmounted) {
+        if (isActiveRequest(task)) {
           failedTilesUntil.set(key, Date.now() + FAILED_TILE_COOLDOWN_MS)
         }
       } finally {
-        inflightTiles.delete(key)
+        activeFetchCount--
+        if (inflightTiles.get(key) === task) inflightTiles.delete(key)
         if (!isUnmounted) drainTileQueue()
       }
     })()
@@ -374,7 +382,6 @@ function ensureTileLoaded(
   const cooldownUntil = failedTilesUntil.get(key)
   if (cooldownUntil !== undefined && Date.now() < cooldownUntil) return
   pendingTileQueue.set(key, { key, dim, z, tx, ty, versionNo, contentHash })
-  drainTileQueue()
 }
 
 let rafId = 0
@@ -401,6 +408,38 @@ function refreshThemeColors(): void {
   themeColors.grid = style.getPropertyValue('--pch-hairline-light').trim() || '#273449'
   themeColors.accent = style.getPropertyValue('--pch-accent').trim() || '#4ade80'
   themeColors.dirt = style.getPropertyValue('--pch-dirt').trim() || '#7c5a3c'
+}
+
+// 临时叠加已随渲染批次提交的 z−1，直至远景父瓦片完成汇总并解码。
+function drawRecentTiles(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+  const dim = props.dimensionKey
+  const span = tileWorldSpan(-1)
+  const size = span * props.camera.pxPerBlock
+  for (const { child, parent } of overlayTiles.value) {
+    if (visibleCoords.size >= HARD_MAX_CACHED_TILES) break
+    const { tx, ty, content_hash: hash } = child
+    const coord = coordKey(dim, -1, tx, ty)
+    const previousKey = latestByCoord.get(coord)
+    const newer = !parent || child.revision > parent.revision
+    // 新父索引已经覆盖此处时不再请求子图，已有补图等父位图就绪后再撤。
+    if (!newer && !previousKey) continue
+    const parentReady = parent && bitmapCache.has(cacheKey(dim, parent.z, parent.tx, parent.ty, parent.content_hash))
+    if (!newer && parentReady) continue
+    visibleCoords.add(coord)
+    if (newer) ensureTileLoaded(dim, -1, tx, ty, hash, undefined, hash)
+    const cached = previousKey && bitmapCache.get(previousKey)
+    if (!cached) continue
+    // 子图本身也在换版时，不能让其旧版盖住已更新的父图。
+    const revision = previousKey === cacheKey(dim, -1, tx, ty, hash) ? child.revision : cached.revision
+    if (parentReady && revision <= parent.revision) continue
+    const { sx, sy } = worldToScreen(tx * span, ty * span, props.camera, width, height)
+    const x = Math.floor(sx)
+    const y = Math.floor(sy)
+    const w = Math.floor(sx + size) - x
+    const h = Math.floor(sy + size) - y
+    ctx.fillRect(x, y, w, h)
+    ctx.drawImage(cached.bitmap, x, y, w, h)
+  }
 }
 
 function drawCanvas(): void {
@@ -435,7 +474,7 @@ function drawCanvas(): void {
   // 决定绘制层级：若存在该层瓦片则用该层，否则回退 z0
   const preferredZ = activeZoom.value
   const drawZ: PyramidZoom =
-    (tileMapsByZoom.value[preferredZ]?.size ?? 0) > 0 ? preferredZ : 0
+    tileMapsByZoom.value[preferredZ]?.size || overlayTiles.value.length ? preferredZ : 0
   const span = tileWorldSpan(drawZ)
 
   const minTx = Math.floor(tl.bx / span)
@@ -443,7 +482,9 @@ function drawCanvas(): void {
   const minTy = Math.floor(tl.bz / span)
   const maxTy = Math.floor(br.bz / span)
   const pxSpan = span * props.camera.pxPerBlock
-  latestViewport = { dim: props.dimensionKey, z: drawZ, minTx, maxTx, minTy, maxTy }
+  // 重建未发出的队列，取消离开视口及被父图覆盖的补图，保留在途请求。
+  visibleCoords.clear()
+  pendingTileQueue.clear()
 
   const tileMap = tileMapsByZoom.value[drawZ] ?? new Map<string, TileEntry>()
 
@@ -452,14 +493,12 @@ function drawCanvas(): void {
     // 准备回退层（若目标层新瓦片尚未下载完成，临时用已缓存的相邻层垫底防闪黑）
     const parentZ = (drawZ - 1) as PyramidZoom
     const parentIndex = tileMapsByZoom.value[parentZ] ?? new Map<string, TileEntry>()
-    let frameVisibleTiles = 0
-    let frameLoadBudget = HARD_MAX_CACHED_TILES
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const entry = tileMap.get(tileKey(drawZ, tx, ty))
-        if (!entry) continue
-        frameVisibleTiles++
+        if (!entry || visibleCoords.size >= HARD_MAX_CACHED_TILES) continue
+        visibleCoords.add(coordKey(props.dimensionKey, drawZ, tx, ty))
 
         const isPreviewTarget =
           props.previewVersion !== null &&
@@ -525,18 +564,15 @@ function drawCanvas(): void {
               }
             }
           }
-          if (frameLoadBudget > 0) {
-            frameLoadBudget--
-            ensureTileLoaded(
-              props.dimensionKey,
-              drawZ,
-              tx,
-              ty,
-              tag,
-              isPreviewTarget ? props.previewVersion!.version_no : undefined,
-              isPreviewTarget ? undefined : entry.content_hash,
-            )
-          }
+          ensureTileLoaded(
+            props.dimensionKey,
+            drawZ,
+            tx,
+            ty,
+            tag,
+            isPreviewTarget ? props.previewVersion!.version_no : undefined,
+            isPreviewTarget ? undefined : entry.content_hash,
+          )
         }
 
         if (isPreviewTarget) {
@@ -554,7 +590,8 @@ function drawCanvas(): void {
         }
       }
     }
-    lastVisibleTileCount = frameVisibleTiles
+    drawRecentTiles(ctx, w, h)
+    drainTileQueue()
   }
 
   // 可选 16×16 区块网格叠加（仅在精细区块级 LOD 显示，缩小时自动隐藏免糊成一片）
@@ -945,7 +982,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isUnmounted = true
   pendingTileQueue.clear()
-  latestViewport = null
+  inflightTiles.clear()
+  visibleCoords.clear()
   window.removeEventListener('keydown', onKeyDown)
   if (rafId) cancelAnimationFrame(rafId)
   if (viewportTimer !== null) window.clearTimeout(viewportTimer)
@@ -961,8 +999,21 @@ onBeforeUnmount(() => {
   latestByCoord.clear()
 })
 
+// 仅回收新索引明确移除的坐标。哈希变化时保留旧位图直到新版解码成功。
+watch(tileMapsByZoom, (indices) => {
+  for (const [key, item] of bitmapCache) {
+    const index = indices[item.z]
+    if (index && !index.has(tileKey(item.z, item.tx, item.ty))) evictEntry(key)
+  }
+  if (hoverState.value?.tileFallback) {
+    const { bx, bz } = hoverState.value
+    hoverState.value.tileFallback = findTileAtBlock(bx, bz)
+  }
+  scheduleDraw()
+})
+
 watch(
-  () => [props.dimensionKey, props.tilesByZoom, props.showChunkGrid, props.previewVersion],
+  () => [props.showChunkGrid, props.previewVersion],
   () => scheduleDraw(),
   { deep: false },
 )
@@ -980,8 +1031,11 @@ watch(
   () => props.dimensionKey,
   () => {
     openClusterId.value = null
+    hoverState.value = null
     pendingTileQueue.clear()
-    latestViewport = null
+    inflightTiles.clear()
+    failedTilesUntil.clear()
+    visibleCoords.clear()
     for (const item of bitmapCache.values()) item.bitmap.close()
     bitmapCache.clear()
     latestByCoord.clear()
