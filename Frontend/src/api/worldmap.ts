@@ -210,6 +210,8 @@ export async function listWorldTiles(dimKey: string, z: number): Promise<TileLis
 }
 
 const TILE_CACHE_NAME = 'pch-worldmap-tiles-v1'
+const MAX_PERSISTENT_TILES = 2000
+const PERSISTENT_EVICT_BATCH = 200
 
 function buildTileCacheUrl(
   dimKey: string,
@@ -236,6 +238,69 @@ async function openTileCache(): Promise<Cache | null> {
   }
 }
 
+export async function evictTileCache(
+  dimKey: string,
+  z: number,
+  tx: number,
+  ty: number,
+  versionNo?: number,
+  contentHash?: string,
+): Promise<void> {
+  const cacheUrl = buildTileCacheUrl(dimKey, z, tx, ty, versionNo, contentHash)
+  if (!cacheUrl) return
+  const tileCache = await openTileCache()
+  if (!tileCache) return
+  try {
+    await tileCache.delete(cacheUrl)
+  } catch {
+    // 忽略清理异常
+  }
+}
+
+async function trimTileCacheIfNeeded(tileCache: Cache, currentUrl: string): Promise<void> {
+  if (typeof tileCache.keys !== 'function') return
+  try {
+    const keys = await tileCache.keys()
+    const pathPrefix = currentUrl.split('?')[0]
+    // 1. 清理同坐标旧哈希缓存条目
+    for (const req of keys) {
+      const reqUrl = typeof req === 'string' ? req : req.url
+      if (reqUrl !== currentUrl && reqUrl.startsWith(`${pathPrefix}?h=`)) {
+        await tileCache.delete(req)
+      }
+    }
+    // 2. 总量超上限时淘汰最早一批，防 QuotaExceededError
+    if (keys.length > MAX_PERSISTENT_TILES) {
+      const toEvict = keys.slice(0, Math.min(PERSISTENT_EVICT_BATCH, keys.length - MAX_PERSISTENT_TILES + PERSISTENT_EVICT_BATCH))
+      for (const req of toEvict) {
+        const reqUrl = typeof req === 'string' ? req : req.url
+        if (reqUrl !== currentUrl) {
+          await tileCache.delete(req)
+        }
+      }
+    }
+  } catch {
+    // 忽略维护异常
+  }
+}
+
+function isCacheableTileResponse(
+  blob: Blob,
+  headers: Record<string, unknown> | undefined,
+  contentHash?: string,
+): boolean {
+  if (!blob || blob.size <= 0) return false
+  if (blob.type && !blob.type.startsWith('image/')) return false
+  if (contentHash && headers) {
+    const etag = String(headers.etag ?? headers.ETag ?? '')
+    const cc = String(headers['cache-control'] ?? headers['Cache-Control'] ?? '').toLowerCase()
+    if (etag && !etag.includes(contentHash) && !cc.includes('immutable')) {
+      return false
+    }
+  }
+  return true
+}
+
 export async function fetchTileBlob(
   dimKey: string,
   z: number,
@@ -249,7 +314,13 @@ export async function fetchTileBlob(
   if (tileCache && cacheUrl) {
     try {
       const hit = await tileCache.match(cacheUrl)
-      if (hit) return await hit.blob()
+      if (hit) {
+        const cachedBlob = await hit.blob()
+        if (cachedBlob.size > 0 && (!cachedBlob.type || cachedBlob.type.startsWith('image/'))) {
+          return cachedBlob
+        }
+        await tileCache.delete(cacheUrl)
+      }
     } catch {
       // 忽略本地 Cache Storage 读取异常，回退网络拉取
     }
@@ -258,7 +329,7 @@ export async function fetchTileBlob(
   const params: Record<string, string | number> = {}
   if (versionNo !== undefined) params.version = versionNo
   if (contentHash) params.h = contentHash
-  const { data } = await http.get<Blob>(
+  const resp = await http.get<Blob>(
     `/v1/map/worlds/${encodeURIComponent(dimKey)}/tiles/${z}/${tx}/${ty}.png`,
     {
       params: Object.keys(params).length > 0 ? params : undefined,
@@ -266,16 +337,28 @@ export async function fetchTileBlob(
       responseType: 'blob',
     },
   )
+  const { data, headers } = resp
 
-  if (tileCache && cacheUrl && typeof Response !== 'undefined') {
-    void tileCache
-      .put(
-        cacheUrl,
-        new Response(data, {
-          headers: { 'Content-Type': data.type || 'image/webp' },
-        }),
-      )
-      .catch(() => {})
+  if (
+    tileCache &&
+    cacheUrl &&
+    typeof Response !== 'undefined' &&
+    isCacheableTileResponse(data, headers as Record<string, unknown> | undefined, contentHash)
+  ) {
+    void (async () => {
+      try {
+        await tileCache.put(
+          cacheUrl,
+          new Response(data, {
+            headers: { 'Content-Type': data.type || 'image/webp' },
+          }),
+        )
+        await trimTileCacheIfNeeded(tileCache, cacheUrl)
+      } catch {
+        // 配额满时清理旧条目后忽略
+        await trimTileCacheIfNeeded(tileCache, cacheUrl)
+      }
+    })()
   }
   return data
 }

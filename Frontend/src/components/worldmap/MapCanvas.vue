@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  evictTileCache,
   fetchTileBlob,
   type ChunkAttribution,
   type TileEntry,
@@ -77,8 +78,10 @@ const latestByCoord = new Map<string, string>()
 const inflightTiles = new Set<string>()
 const failedTilesUntil = new Map<string, number>()
 const MAX_CACHED_TILES = 600
+const HARD_MAX_CACHED_TILES = 1200
 const FAILED_TILE_COOLDOWN_MS = 5000
 const MAX_CONCURRENT_TILE_FETCHES = 6
+let lastVisibleTileCount = 0
 
 interface TileFetchTask {
   key: string
@@ -235,20 +238,30 @@ function evictEntry(key: string): void {
 }
 
 function evictIfNeeded(): void {
-  if (bitmapCache.size <= MAX_CACHED_TILES) return
+  const effectiveCap = Math.min(
+    HARD_MAX_CACHED_TILES,
+    Math.max(MAX_CACHED_TILES, lastVisibleTileCount),
+  )
+  if (bitmapCache.size <= effectiveCap) return
   // 第一轮优先驱逐视口外的旧瓦片，避免当前视口内发生缓存抖动
   for (const [k, item] of bitmapCache.entries()) {
-    if (bitmapCache.size <= MAX_CACHED_TILES) return
+    if (bitmapCache.size <= effectiveCap) return
     if (!isCoordInLatestViewport(item)) {
       evictEntry(k)
     }
   }
-  // 极端缩小时若视口内瓦片本身超过上限，再按 LRU 顺序驱逐最旧条目
-  while (bitmapCache.size > MAX_CACHED_TILES) {
+  while (bitmapCache.size > effectiveCap) {
     const oldestKey = bitmapCache.keys().next().value
     if (!oldestKey) break
     evictEntry(oldestKey)
   }
+}
+
+function isTaskStillCurrent(task: TileFetchTask): boolean {
+  if (task.versionNo !== undefined) return true
+  if (!task.contentHash) return true
+  const currentEntry = tileMapsByZoom.value[task.z]?.get(tileKey(task.z, task.tx, task.ty))
+  return currentEntry?.content_hash === task.contentHash
 }
 
 function isTileStillVisible(task: TileFetchTask): boolean {
@@ -275,6 +288,7 @@ function drainTileQueue(): void {
 
     if (bitmapCache.has(key) || inflightTiles.has(key)) continue
     if (!isTileStillVisible(task)) continue
+    if (!isTaskStillCurrent(task)) continue
     const cooldownUntil = failedTilesUntil.get(key)
     if (cooldownUntil !== undefined && Date.now() < cooldownUntil) continue
 
@@ -289,9 +303,16 @@ function drainTileQueue(): void {
           task.versionNo,
           task.contentHash,
         )
-        if (isUnmounted || task.dim !== props.dimensionKey) return
-        const bitmap = await createImageBitmap(blob)
-        if (isUnmounted || task.dim !== props.dimensionKey) {
+        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) return
+        let bitmap: ImageBitmap
+        try {
+          bitmap = await createImageBitmap(blob)
+        } catch (decodeErr) {
+          // 缓存中若落盘了损坏图片，主动清除对应 Cache Storage 条目实现自愈
+          void evictTileCache(task.dim, task.z, task.tx, task.ty, task.versionNo, task.contentHash)
+          throw decodeErr
+        }
+        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) {
           bitmap.close()
           return
         }
@@ -415,14 +436,18 @@ function drawCanvas(): void {
     // 准备回退层（若目标层新瓦片尚未下载完成，临时用已缓存的相邻层垫底防闪黑）
     const parentZ = (drawZ - 1) as PyramidZoom
     const parentIndex = tileMapsByZoom.value[parentZ] ?? new Map<string, TileEntry>()
+    let frameVisibleTiles = 0
+    let frameLoadBudget = HARD_MAX_CACHED_TILES
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const entry = tileMap.get(tileKey(drawZ, tx, ty))
         if (!entry) continue
+        frameVisibleTiles++
 
         const isPreviewTarget =
           props.previewVersion !== null &&
+          props.previewVersion.dimension_key === props.dimensionKey &&
           props.previewVersion.z === drawZ &&
           props.previewVersion.tx === tx &&
           props.previewVersion.ty === ty
@@ -484,15 +509,18 @@ function drawCanvas(): void {
               }
             }
           }
-          ensureTileLoaded(
-            props.dimensionKey,
-            drawZ,
-            tx,
-            ty,
-            tag,
-            isPreviewTarget ? props.previewVersion!.version_no : undefined,
-            isPreviewTarget ? undefined : entry.content_hash,
-          )
+          if (frameLoadBudget > 0) {
+            frameLoadBudget--
+            ensureTileLoaded(
+              props.dimensionKey,
+              drawZ,
+              tx,
+              ty,
+              tag,
+              isPreviewTarget ? props.previewVersion!.version_no : undefined,
+              isPreviewTarget ? undefined : entry.content_hash,
+            )
+          }
         }
 
         if (isPreviewTarget) {
@@ -510,6 +538,7 @@ function drawCanvas(): void {
         }
       }
     }
+    lastVisibleTileCount = frameVisibleTiles
   }
 
   // 可选 16×16 区块网格叠加（仅在精细区块级 LOD 显示，缩小时自动隐藏免糊成一片）
