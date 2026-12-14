@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  evictTileCache,
   fetchTileBlob,
   type ChunkAttribution,
   type TileEntry,
@@ -66,13 +67,21 @@ const viewHeight = ref(600)
 // 瓦片位图缓存（按 dim:z:tx:ty:hash:ver 缓存；组件卸载或驱逐时主动 close 防泄漏）
 interface CachedBitmap {
   bitmap: ImageBitmap
+  dim: string
+  z: number
+  tx: number
+  ty: number
 }
 const bitmapCache = new Map<string, CachedBitmap>()
+// 按坐标索引最近一次已渲染的瓦片 cacheKey（Stale-While-Revalidate：版本变更时先画旧版垫底）
+const latestByCoord = new Map<string, string>()
 const inflightTiles = new Set<string>()
 const failedTilesUntil = new Map<string, number>()
-const MAX_CACHED_TILES = 160
+const MAX_CACHED_TILES = 600
+const HARD_MAX_CACHED_TILES = 1200
 const FAILED_TILE_COOLDOWN_MS = 5000
 const MAX_CONCURRENT_TILE_FETCHES = 6
+let lastVisibleTileCount = 0
 
 interface TileFetchTask {
   key: string
@@ -195,14 +204,64 @@ function cacheKey(dim: string, z: number, tx: number, ty: number, tag: string): 
   return `${dim}|${z}|${tx}|${ty}|${tag}`
 }
 
+function coordKey(dim: string, z: number, tx: number, ty: number): string {
+  return `${dim}|${z}|${tx}|${ty}`
+}
+
+function touchBitmap(key: string, item: CachedBitmap): CachedBitmap {
+  bitmapCache.delete(key)
+  bitmapCache.set(key, item)
+  return item
+}
+
+function isCoordInLatestViewport(item: CachedBitmap): boolean {
+  if (!latestViewport) return false
+  return (
+    item.dim === latestViewport.dim &&
+    item.z === latestViewport.z &&
+    item.tx >= latestViewport.minTx &&
+    item.tx <= latestViewport.maxTx &&
+    item.ty >= latestViewport.minTy &&
+    item.ty <= latestViewport.maxTy
+  )
+}
+
+function evictEntry(key: string): void {
+  const item = bitmapCache.get(key)
+  if (!item) return
+  item.bitmap.close()
+  bitmapCache.delete(key)
+  const cKey = coordKey(item.dim, item.z, item.tx, item.ty)
+  if (latestByCoord.get(cKey) === key) {
+    latestByCoord.delete(cKey)
+  }
+}
+
 function evictIfNeeded(): void {
-  while (bitmapCache.size > MAX_CACHED_TILES) {
+  const effectiveCap = Math.min(
+    HARD_MAX_CACHED_TILES,
+    Math.max(MAX_CACHED_TILES, lastVisibleTileCount),
+  )
+  if (bitmapCache.size <= effectiveCap) return
+  // 第一轮优先驱逐视口外的旧瓦片，避免当前视口内发生缓存抖动
+  for (const [k, item] of bitmapCache.entries()) {
+    if (bitmapCache.size <= effectiveCap) return
+    if (!isCoordInLatestViewport(item)) {
+      evictEntry(k)
+    }
+  }
+  while (bitmapCache.size > effectiveCap) {
     const oldestKey = bitmapCache.keys().next().value
     if (!oldestKey) break
-    const item = bitmapCache.get(oldestKey)
-    item?.bitmap.close()
-    bitmapCache.delete(oldestKey)
+    evictEntry(oldestKey)
   }
+}
+
+function isTaskStillCurrent(task: TileFetchTask): boolean {
+  if (task.versionNo !== undefined) return true
+  if (!task.contentHash) return true
+  const currentEntry = tileMapsByZoom.value[task.z]?.get(tileKey(task.z, task.tx, task.ty))
+  return currentEntry?.content_hash === task.contentHash
 }
 
 function isTileStillVisible(task: TileFetchTask): boolean {
@@ -229,6 +288,7 @@ function drainTileQueue(): void {
 
     if (bitmapCache.has(key) || inflightTiles.has(key)) continue
     if (!isTileStillVisible(task)) continue
+    if (!isTaskStillCurrent(task)) continue
     const cooldownUntil = failedTilesUntil.get(key)
     if (cooldownUntil !== undefined && Date.now() < cooldownUntil) continue
 
@@ -243,14 +303,32 @@ function drainTileQueue(): void {
           task.versionNo,
           task.contentHash,
         )
-        if (isUnmounted || task.dim !== props.dimensionKey) return
-        const bitmap = await createImageBitmap(blob)
-        if (isUnmounted || task.dim !== props.dimensionKey) {
+        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) return
+        let bitmap: ImageBitmap
+        try {
+          bitmap = await createImageBitmap(blob)
+        } catch (decodeErr) {
+          // 缓存中若落盘了损坏图片，主动清除对应 Cache Storage 条目实现自愈
+          void evictTileCache(task.dim, task.z, task.tx, task.ty, task.versionNo, task.contentHash)
+          throw decodeErr
+        }
+        if (isUnmounted || task.dim !== props.dimensionKey || !isTaskStillCurrent(task)) {
           bitmap.close()
           return
         }
         failedTilesUntil.delete(key)
-        bitmapCache.set(key, { bitmap })
+        bitmapCache.set(key, { bitmap, dim: task.dim, z: task.z, tx: task.tx, ty: task.ty })
+        // 非历史版本预览时更新坐标最新位图指针，并释放被替代的旧版位图
+        if (task.versionNo === undefined) {
+          const cKey = coordKey(task.dim, task.z, task.tx, task.ty)
+          const prevKey = latestByCoord.get(cKey)
+          latestByCoord.set(cKey, key)
+          if (prevKey && prevKey !== key) {
+            const prevItem = bitmapCache.get(prevKey)
+            prevItem?.bitmap.close()
+            bitmapCache.delete(prevKey)
+          }
+        }
         evictIfNeeded()
         scheduleDraw()
       } catch {
@@ -358,14 +436,18 @@ function drawCanvas(): void {
     // 准备回退层（若目标层新瓦片尚未下载完成，临时用已缓存的相邻层垫底防闪黑）
     const parentZ = (drawZ - 1) as PyramidZoom
     const parentIndex = tileMapsByZoom.value[parentZ] ?? new Map<string, TileEntry>()
+    let frameVisibleTiles = 0
+    let frameLoadBudget = HARD_MAX_CACHED_TILES
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const entry = tileMap.get(tileKey(drawZ, tx, ty))
         if (!entry) continue
+        frameVisibleTiles++
 
         const isPreviewTarget =
           props.previewVersion !== null &&
+          props.previewVersion.dimension_key === props.dimensionKey &&
           props.previewVersion.z === drawZ &&
           props.previewVersion.tx === tx &&
           props.previewVersion.ty === ty
@@ -379,6 +461,7 @@ function drawCanvas(): void {
         const { sx, sy } = worldToScreen(tx * span, ty * span, props.camera, w, h)
 
         if (cached) {
+          touchBitmap(key, cached)
           ctx.drawImage(
             cached.bitmap,
             Math.floor(sx),
@@ -387,10 +470,12 @@ function drawCanvas(): void {
             Math.ceil(pxSpan),
           )
         } else {
-          // 历史版本预览尚未拉回/失败时优先用当前最新版垫底防黑块；否则用父层象限临时垫底防跨层闪黑
-          const currentFallback = isPreviewTarget
-            ? bitmapCache.get(cacheKey(props.dimensionKey, drawZ, tx, ty, entry.content_hash))
-            : undefined
+          // 优先用同坐标已缓存的旧版瓦片垫底（Stale-While-Revalidate），防止版本更新或历史预览闪白；
+          // 其次用父层象限临时垫底防跨层闪黑。
+          const staleKey = isPreviewTarget
+            ? cacheKey(props.dimensionKey, drawZ, tx, ty, entry.content_hash)
+            : latestByCoord.get(coordKey(props.dimensionKey, drawZ, tx, ty))
+          const currentFallback = staleKey ? bitmapCache.get(staleKey) : undefined
           if (currentFallback) {
             ctx.drawImage(
               currentFallback.bitmap,
@@ -424,15 +509,18 @@ function drawCanvas(): void {
               }
             }
           }
-          ensureTileLoaded(
-            props.dimensionKey,
-            drawZ,
-            tx,
-            ty,
-            tag,
-            isPreviewTarget ? props.previewVersion!.version_no : undefined,
-            isPreviewTarget ? undefined : entry.content_hash,
-          )
+          if (frameLoadBudget > 0) {
+            frameLoadBudget--
+            ensureTileLoaded(
+              props.dimensionKey,
+              drawZ,
+              tx,
+              ty,
+              tag,
+              isPreviewTarget ? props.previewVersion!.version_no : undefined,
+              isPreviewTarget ? undefined : entry.content_hash,
+            )
+          }
         }
 
         if (isPreviewTarget) {
@@ -450,6 +538,7 @@ function drawCanvas(): void {
         }
       }
     }
+    lastVisibleTileCount = frameVisibleTiles
   }
 
   // 可选 16×16 区块网格叠加（仅在精细区块级 LOD 显示，缩小时自动隐藏免糊成一片）
@@ -717,6 +806,7 @@ onBeforeUnmount(() => {
     item.bitmap.close()
   }
   bitmapCache.clear()
+  latestByCoord.clear()
 })
 
 watch(
@@ -742,6 +832,7 @@ watch(
     latestViewport = null
     for (const item of bitmapCache.values()) item.bitmap.close()
     bitmapCache.clear()
+    latestByCoord.clear()
     emitViewportDebounced()
     scheduleDraw()
   },
