@@ -263,6 +263,36 @@ class RunBackoffTest(unittest.TestCase):
         pending.assert_not_called()
         server.logger.warning.assert_not_called()
 
+    def test_presence_reported_on_join_left_and_server_stop(self):
+        notifier.configure(_cfg())
+        server = mock.Mock()
+        server.is_server_running.return_value = True
+
+        with (
+            mock.patch.object(notifier.client, "report_server_presence", return_value=True) as report,
+            mock.patch.object(notifier.sheet_client, "pending_notifications", return_value=[]),
+        ):
+            notifier.on_player_joined(server, "Alice", None)
+            notifier.on_player_left(server, "Alice")
+            notifier.on_server_stop(server, 0)
+
+        calls = [
+            (c.args[1], c.kwargs.get("server_running"))
+            for c in report.call_args_list
+        ]
+        self.assertEqual(calls, [(1, True), (0, True), (0, False)])
+
+    def test_refresh_online_count_prefers_rcon_list_and_falls_back_to_dict(self):
+        notifier._set_online("Alice", "u1")
+        server = mock.Mock()
+        server.is_server_running.return_value = True
+        server.rcon_query.return_value = "There are 2 of a max 20 players online: Alice, Bob"
+        self.assertEqual(notifier._refresh_online_count_from_rcon(server), 2)
+
+        # RCON 不可用时回退内存字典数量
+        server.rcon_query.return_value = None
+        self.assertEqual(notifier._refresh_online_count_from_rcon(server), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

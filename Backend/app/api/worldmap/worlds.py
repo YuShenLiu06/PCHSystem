@@ -60,6 +60,8 @@ async def get_worlds_overview(
         settings=map_settings,
         last_render_run=runs[0] if runs else None,
         next_scheduled_at=scheduler.next_scheduled_at,
+        scheduler_state=scheduler.scheduler_state(map_settings.auto_render_enabled),
+        online_players=scheduler.online_players,
     )
 
 

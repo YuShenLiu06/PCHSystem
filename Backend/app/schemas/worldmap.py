@@ -99,6 +99,8 @@ class WorldsOverviewResponse(BaseModel):
     settings: WorldMapSettings
     last_render_run: Optional[RenderRunBrief] = None
     next_scheduled_at: Optional[datetime] = None
+    scheduler_state: Literal["running", "paused_no_players", "disabled"] = "running"
+    online_players: Optional[int] = None
 
 
 class TileEntry(BaseModel):
@@ -393,10 +395,29 @@ class RenderProgressResponse(BaseModel):
     error_message: Optional[str] = None
 
 
+SchedulerState = Literal["running", "paused_no_players", "disabled"]
+
+
+class ServerPresenceRequest(BaseModel):
+    """MCDR 插件上报的服务器在线玩家数与运行状态（零坐标/零雷达）。"""
+
+    online_players: int = Field(ge=0, le=10000)
+    server_running: bool = True
+
+
+class ServerPresenceResponse(BaseModel):
+    online_players: int
+    server_running: bool
+    scheduler_state: SchedulerState
+    next_scheduled_at: Optional[datetime] = None
+
+
 class RenderSettingsResponse(BaseModel):
     settings: WorldMapSettings
     recent_runs: list[RenderRunBrief]
     next_scheduled_at: Optional[datetime] = None
+    scheduler_state: SchedulerState = "running"
+    online_players: Optional[int] = None
     world_source_configured: bool
     map_data_configured: bool
     storage_stats: WorldMapStorageStats = Field(default_factory=WorldMapStorageStats)

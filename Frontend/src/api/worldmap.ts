@@ -70,6 +70,8 @@ export interface DimensionSummary {
   updated_at: string
 }
 
+export type SchedulerState = 'running' | 'paused_no_players' | 'disabled'
+
 export interface WorldsOverview {
   dimensions: DimensionSummary[]
   world_source_configured: boolean
@@ -77,6 +79,8 @@ export interface WorldsOverview {
   settings: WorldMapSettings
   last_render_run: RenderRunBrief | null
   next_scheduled_at: string | null
+  scheduler_state?: SchedulerState
+  online_players?: number | null
 }
 
 export interface TileEntry {
@@ -191,6 +195,8 @@ export interface RenderSettingsResponse {
   settings: WorldMapSettings
   recent_runs: RenderRunBrief[]
   next_scheduled_at: string | null
+  scheduler_state?: SchedulerState
+  online_players?: number | null
   world_source_configured: boolean
   map_data_configured: boolean
   storage_stats: WorldMapStorageStats

@@ -4739,6 +4739,52 @@
         ]
       }
     },
+    "/v1/map/server-presence": {
+      "post": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "MCDR 上报服务器在线玩家数与运行状态（无人时自动暂停渲染计时器并释放内存）",
+        "operationId": "post_server_presence_v1_map_server_presence_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ServerPresenceRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerPresenceResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "X-Service-Token": []
+          }
+        ]
+      }
+    },
     "/v1/map/admin/render-now": {
       "post": {
         "tags": [
@@ -7372,6 +7418,27 @@
             ],
             "title": "Next Scheduled At"
           },
+          "scheduler_state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "paused_no_players",
+              "disabled"
+            ],
+            "title": "Scheduler State",
+            "default": "running"
+          },
+          "online_players": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Online Players"
+          },
           "world_source_configured": {
             "type": "boolean",
             "title": "World Source Configured"
@@ -8134,6 +8201,67 @@
         ],
         "title": "ServerModSourceToggle",
         "description": "``PATCH /mod-sources/{name}`` body：逐源启停（迭代 3 卡片开关）。"
+      },
+      "ServerPresenceRequest": {
+        "properties": {
+          "online_players": {
+            "type": "integer",
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Online Players"
+          },
+          "server_running": {
+            "type": "boolean",
+            "title": "Server Running",
+            "default": true
+          }
+        },
+        "type": "object",
+        "required": [
+          "online_players"
+        ],
+        "title": "ServerPresenceRequest",
+        "description": "MCDR 插件上报的服务器在线玩家数与运行状态（零坐标/零雷达）。"
+      },
+      "ServerPresenceResponse": {
+        "properties": {
+          "online_players": {
+            "type": "integer",
+            "title": "Online Players"
+          },
+          "server_running": {
+            "type": "boolean",
+            "title": "Server Running"
+          },
+          "scheduler_state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "paused_no_players",
+              "disabled"
+            ],
+            "title": "Scheduler State"
+          },
+          "next_scheduled_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Scheduled At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "online_players",
+          "server_running",
+          "scheduler_state"
+        ],
+        "title": "ServerPresenceResponse"
       },
       "SheetCreateRequest": {
         "properties": {
@@ -10130,6 +10258,27 @@
               }
             ],
             "title": "Next Scheduled At"
+          },
+          "scheduler_state": {
+            "type": "string",
+            "enum": [
+              "running",
+              "paused_no_players",
+              "disabled"
+            ],
+            "title": "Scheduler State",
+            "default": "running"
+          },
+          "online_players": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Online Players"
           }
         },
         "type": "object",

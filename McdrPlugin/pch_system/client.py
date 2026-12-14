@@ -49,3 +49,31 @@ def request_login_url(cfg: PchSystemConfig, player_name: str, player_uuid: str) 
             last_err = repr(e)
     _log.error("request_login_url failed for %s: %s", player_name, last_err)
     return None
+
+
+def report_server_presence(
+    cfg: PchSystemConfig,
+    online_players: int,
+    *,
+    server_running: bool = True,
+) -> bool:
+    """调后端 POST /v1/map/server-presence 上报在线玩家数（无人时自动暂停后端渲染计时器）。
+
+    非关键路径：单次请求带超时，网络失败静默返回 False，不刷屏。
+    """
+    if not cfg.api_url or not cfg.service_token:
+        return False
+    url = f"{cfg.api_url.rstrip('/')}/v1/map/server-presence"
+    payload = {
+        "online_players": max(0, int(online_players)) if server_running else 0,
+        "server_running": bool(server_running),
+    }
+    headers = {"X-Service-Token": cfg.service_token, "Content-Type": "application/json"}
+    try:
+        resp = requests.post(
+            url, json=payload, headers=headers, timeout=cfg.http_timeout_seconds
+        )
+        return resp.status_code == 200
+    except requests.RequestException as e:
+        _log.debug("report_server_presence failed: %r", e)
+        return False

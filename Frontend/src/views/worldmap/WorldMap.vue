@@ -783,9 +783,11 @@ onBeforeUnmount(() => {
         <div v-if="overview" class="wm-schedule-pill">
           <span>
             {{
-              overview.settings.auto_render_enabled
-                ? `固定每 ${overview.settings.refresh_interval_seconds}s 覆盖更新`
-                : '定时覆盖已暂停'
+              !overview.settings.auto_render_enabled
+                ? '定时覆盖已暂停'
+                : overview.scheduler_state === 'paused_no_players'
+                  ? '服内无玩家 · 渲染计时器已休眠'
+                  : `固定每 ${overview.settings.refresh_interval_seconds}s 覆盖更新`
             }}
           </span>
           <span v-if="overview.next_scheduled_at" class="wm-mono">

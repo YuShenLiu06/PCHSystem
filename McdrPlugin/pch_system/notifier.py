@@ -12,12 +12,13 @@
 """
 import logging
 import threading
+import time
 
 import uuid_api_remake  # RS-8
 
 from mcdreforged.api.decorator import new_thread
 
-from . import sheet_client
+from . import client, sheet_client
 from .backoff import backoff_interval
 from .config import PchSystemConfig
 from .messages import format_notification
@@ -40,6 +41,16 @@ def _set_online(name: str, uuid: str) -> None:
 def _pop_online(name: str) -> None:
     with _online_lock:
         _online_players.pop(name, None)
+
+
+def _clear_online() -> None:
+    with _online_lock:
+        _online_players.clear()
+
+
+def _online_count() -> int:
+    with _online_lock:
+        return len(_online_players)
 
 
 def _snapshot_online() -> dict:
@@ -83,13 +94,39 @@ def init_online_from_rcon(server) -> None:
             _set_online(name, uuid_api_remake.get_uuid(name))
         except Exception as e:  # noqa: BLE001
             _log.warning("uuid lookup failed for %s during init: %s", name, e)
+    _spawn_presence_push(_online_count(), True)
+
+
+def _refresh_online_count_from_rcon(server) -> int:
+    """尝试用 RCON 'list' 校对在线人数；RCON 不可用时回退事件维护的 _online_players。"""
+    if not server.is_server_running():
+        return 0
+    try:
+        raw = server.rcon_query("list")
+    except Exception:  # noqa: BLE001
+        return _online_count()
+    if raw is None or not isinstance(raw, str) or ":" not in raw:
+        return _online_count()
+    names = _parse_rcon_list(raw)
+    return len(names)
+
+
+@new_thread('pch_presence_push')
+def _spawn_presence_push(online_players: int, server_running: bool) -> None:
+    """后台异步上报服务器在线玩家数给后端（RS-6：不阻塞事件主线程）。"""
+    try:
+        client.report_server_presence(
+            _CURRENT_CFG, online_players, server_running=server_running
+        )
+    except Exception as e:  # noqa: BLE001
+        _log.debug("presence push failed: %s", e)
 
 
 def on_player_joined(server, player, info) -> None:
-    """玩家上线：推导 uuid 存字典；立即拉一次 pending 补推离线堆积。
+    """玩家上线：推导 uuid 存字典；立即拉一次 pending 补推离线堆积并上报在线人数。
 
     本回调跑在 MCDR 事件主线程（mcdr.player_joined → task executor = 主线程），
-    故只做轻量的 uuid 推导 + set_online，**补推**（pending+ack 两次 HTTP）必须
+    故只做轻量的 uuid 推导 + set_online，**补推与在线人数上报**必须
     卸载到 @new_thread 后台线程，否则阻塞服务端主 tick（RS-6）。
     """
     try:
@@ -99,12 +136,16 @@ def on_player_joined(server, player, info) -> None:
         return
     _set_online(player, uuid_)
     # 补推卸载到后台线程，不阻塞事件回调（RS-6）
-    _spawn_join_push(server, player, uuid_)
+    _spawn_join_push(server, player, uuid_, _online_count())
 
 
 @new_thread('pch_sheet_join_push')
-def _spawn_join_push(server, player_name: str, player_uuid: str) -> None:
-    """上线补推后台线程：拉一次 pending → tell → ack。"""
+def _spawn_join_push(server, player_name: str, player_uuid: str, online_count: int = 1) -> None:
+    """上线补推后台线程：上报在线人数唤醒地图调度器 + 拉一次 pending → tell → ack。"""
+    try:
+        client.report_server_presence(_CURRENT_CFG, online_count, server_running=True)
+    except Exception as e:  # noqa: BLE001
+        _log.debug("join presence push failed: %s", e)
     try:
         _deliver_for_player(server, player_name, player_uuid, cfg=_CURRENT_CFG)
     except Exception as e:  # noqa: BLE001
@@ -112,8 +153,15 @@ def _spawn_join_push(server, player_name: str, player_uuid: str) -> None:
 
 
 def on_player_left(server, player) -> None:
-    """玩家下线：从字典移除。"""
+    """玩家下线：从字典移除，并后台上报最新在线人数（归零时后端自动暂停渲染计时器）。"""
     _pop_online(player)
+    _spawn_presence_push(_online_count(), server.is_server_running())
+
+
+def on_server_stop(server, server_return_code) -> None:
+    """服务端停止（mcdr.server_stop）：清空在线列表并上报无人停服状态。"""
+    _clear_online()
+    _spawn_presence_push(0, False)
 
 
 # === 当前配置注入（由 __init__.py on_load 设置）===
@@ -167,14 +215,34 @@ def run(server, cfg: PchSystemConfig, stop_event: threading.Event) -> None:
     base_interval = max(1.0, float(cfg.notify_poll_interval_seconds))
     backoff_max = max(base_interval, float(cfg.backoff_max_seconds))
     consecutive_failures = 0
+    presence_interval = 60.0
+    last_presence_at = 0.0
+    last_reported_state: tuple | None = None
 
     while not stop_event.is_set():
         interval = backoff_interval(base_interval, consecutive_failures, backoff_max)
 
         if stop_event.wait(interval):
             break  # 被唤醒（停止）
-        if not server.is_server_running():
+
+        now_mono = time.monotonic()
+        running = bool(server.is_server_running())
+        if not running:
+            cur_state = (0, False)
+            if last_reported_state != cur_state:
+                if client.report_server_presence(cfg, 0, server_running=False):
+                    last_reported_state = cur_state
+                    last_presence_at = now_mono
             continue
+
+        # 低频在线人数校对与保活：有人时每 60s 保活，无人时仅状态变化/首次上报一次
+        if now_mono - last_presence_at >= presence_interval or last_reported_state is None:
+            count = _refresh_online_count_from_rcon(server)
+            cur_state = (count, True)
+            if count > 0 or last_reported_state != cur_state:
+                if client.report_server_presence(cfg, count, server_running=True):
+                    last_reported_state = cur_state
+                    last_presence_at = now_mono
 
         online = _snapshot_online()
         if not online:
