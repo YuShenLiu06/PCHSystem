@@ -95,15 +95,10 @@ const chartEndTime = computed<string | null | undefined>(() => {
   if (!p) return null
   return p.archived_at ?? new Date().toISOString()
 })
-
-// 项目总需求量（sum of material need_qty）—— 供 ContributionPieChart 算「未完成」扇区
-const totalNeed = computed(() =>
-  (progress.value?.material_completion ?? []).reduce((s, m) => s + m.need_qty, 0),
-)
 </script>
 
 <template>
-  <el-card v-loading="loading" style="margin-top: 16px;">
+  <el-card class="construction" v-loading="loading" shadow="never">
     <template #header>
       <div style="display: flex; justify-content: space-between; align-items: center;">
         <span>施工进度（方块净放置）</span>
@@ -112,7 +107,7 @@ const totalNeed = computed(() =>
     </template>
 
     <div v-if="!hasData" class="pch-muted">
-      暂无施工记录（constructing 期内由追踪器上报累计）。
+      暂无施工记录，进入施工阶段后将根据上报数据更新
       <div v-if="errorMsg" class="pch-note pch-text-danger" style="margin-top: var(--pch-space-1);">
         最近一次加载失败：{{ errorMsg }}
       </div>
@@ -120,7 +115,7 @@ const totalNeed = computed(() =>
 
     <template v-else>
       <!--
-        具名 slot「charts」：默认渲染三图（时序折线 / 材料完成度柱图 / 账号贡献占比饼图）。
+        具名 slot「charts」：默认渲染三图（时序折线 / 材料完成度柱图 / 玩家贡献饼图）。
         父组件可通过 `<template #charts="{ timeline, completion, totals }">...</template>`
         完全覆盖图表区自定义。slot prop 三件套跨版本稳定（CLAUDE.md 约定）。
       -->
@@ -132,7 +127,7 @@ const totalNeed = computed(() =>
         :totals="slotTotals"
         :account-names="accountNames"
       >
-        <h4 style="margin: 0 0 8px;">时序（按账号累计净放置）</h4>
+        <h4 style="margin: 0 0 8px;">各玩家累计净放置量</h4>
         <TrendLineChart
           v-if="progress && (progress.timeline?.length ?? 0) > 0"
           :points="progress.timeline"
@@ -148,15 +143,23 @@ const totalNeed = computed(() =>
           :items="progress.material_completion"
           :my-net-by-registry="myNetByRegistry"
         />
-        <el-empty v-else description="暂无材料数据（项目无 lock/progress 行或未上报）" />
+        <el-empty v-else description="暂无材料数据，请检查材料清单和上报记录" />
 
-        <h4 style="margin: 16px 0 8px;">账号贡献占比</h4>
+        <h4 style="margin: 16px 0 8px;">施工贡献与剩余量</h4>
         <ContributionPieChart
           v-if="progress"
           :totals="progress.account_totals"
-          :total-need="totalNeed"
+          :materials="slotCompletion"
         />
       </slot>
     </template>
   </el-card>
 </template>
+
+<style scoped>
+.construction { margin-top: 16px; }
+@media (max-width: 640px) {
+  .construction { --el-card-padding: 8px; }
+  .construction :deep(.el-card__header) { padding: 12px 8px; }
+}
+</style>

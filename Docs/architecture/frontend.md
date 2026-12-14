@@ -78,15 +78,16 @@ sequenceDiagram
     participant L as 负责人
     participant F as frontend
     participant API as project-service
-    L->>F: 填表(类型/积分池/负责人) + 选择 .litematic
-    F->>F: 前端校验(文件类型/大小)
-    F->>API: POST /projects (multipart/form-data)
-    API-->>F: 解析结果预览(材料清单)
-    F->>L: 确认材料清单
-    L->>F: 确认
-    F->>API: PATCH /projects/{id} (draft→active)
+    L->>F: 输入标题，选择投影或蓝图
+    F->>API: POST /parsing/batch
+    API-->>F: 逐文件解析结果
+    F->>L: 预览材料清单
+    L->>F: 核对份数和数量，确认创建
+    F->>API: POST /sheets/from-items
+    API-->>F: 新项目详情
 ```
-- `.litematic` 用 `multipart/form-data` 上传，Element Plus `el-upload` 组件。
+
+[移除文件后的建表清单](images/import-preview.png)只对应本次解析的文件。增删文件后需重新解析。施工图表按每种材料的需求和净放置量计算缺口，玩家占比仅以正净放置量为分母。
 
 ### 3.2 绑定确认（双向流程）
 
