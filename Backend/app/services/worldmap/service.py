@@ -51,6 +51,11 @@ from app.services.worldmap.anvil_renderer import (
     render_z0_tile_png,
     resolve_region_dir,
 )
+from app.services.worldmap.rust_bridge import (
+    find_rust_renderer_bin,
+    render_parent_batch_rust,
+    render_z0_batch_rust,
+)
 from app.services.worldmap.storage import (
     MapDataNotConfigured,
     cleanup_stale_tmp_files,
@@ -464,6 +469,8 @@ async def _rebuild_pyramid_ancestors(
     start_child_z: int = 0,
     stop_parent_z: int = PYRAMID_MIN_Z,
     render_pool: Optional[ProcessPoolExecutor] = None,
+    rust_bin: Optional[str] = None,
+    rust_workers: int = 0,
 ) -> tuple[int, int]:
     """根据本轮变更的 ``start_child_z`` 坐标，逐级更新至 ``stop_parent_z`` 父级瓦片。"""
     tiles_updated = 0
@@ -508,9 +515,18 @@ async def _rebuild_pyramid_ancestors(
         if not parent_jobs:
             break
 
-        # 并行合成父瓦片并 CAS 写盘
+        # 并行合成父瓦片并 CAS 写盘（优先 Rust 原生引擎，其次 Python 多进程池，最后回退线程）
         rendered_parents: list[tuple[int, int, str, str, bool, int, int]] = []
-        if render_pool is not None:
+        if rust_bin is not None:
+            rendered_parents = await render_parent_batch_rust(
+                rust_bin,
+                map_data_root=map_data_root,
+                dimension_key=dim.dimension_key,
+                parent_z=parent_z,
+                workers=rust_workers,
+                parent_jobs=parent_jobs,
+            )
+        elif render_pool is not None:
             futs = [
                 (
                     total_chunks,
@@ -793,12 +809,22 @@ async def run_render_cycle(
                 dim_latest_contributor: Optional[int] = triggered_by_account_id
                 dim_latest_ts = run_started
 
-                use_multiprocess = (
+                can_use_native_pipeline = (
                     render_z0_tile_png is _DEFAULT_RENDER_Z0
                     and render_parent_tile_png is _DEFAULT_RENDER_PARENT
                     and write_tile_cas is _DEFAULT_WRITE_TILE_CAS
                 )
+                rust_bin: Optional[str] = None
+                if can_use_native_pipeline and map_settings.render_engine in ("auto", "rust"):
+                    rust_bin = find_rust_renderer_bin(settings.worldmap_rust_bin)
+                    if rust_bin is None and map_settings.render_engine == "rust":
+                        logger.warning(
+                            "worldmap render_engine=rust requested but pch-anvil-render binary not found; falling back to Python"
+                        )
+
+                use_multiprocess = can_use_native_pipeline and rust_bin is None
                 workers = _resolve_render_workers(settings.worldmap_render_workers)
+                rust_batch_size = max(effective_batch_size, 128) if rust_bin is not None else effective_batch_size
                 pool_cm = (
                     ProcessPoolExecutor(
                         max_workers=workers,
@@ -812,9 +838,9 @@ async def run_render_cycle(
 
                 with pool_cm as render_pool:
                     # 4. 每批先在事务外并行算图并 CAS 写盘，再开毫秒级短事务一次性落库提交
-                    for batch_start in range(0, len(ordered_dirty_tiles), effective_batch_size):
+                    for batch_start in range(0, len(ordered_dirty_tiles), rust_batch_size):
                         batch_tiles = ordered_dirty_tiles[
-                            batch_start : batch_start + effective_batch_size
+                            batch_start : batch_start + rust_batch_size
                         ]
                         batch_created_files = []
                         batch_obsolete: set[str] = set()
@@ -823,8 +849,36 @@ async def run_render_cycle(
                             tuple[str, str, bool, int, int, Optional[datetime]],
                         ] = {}
 
-                        # Phase A（无 DB 事务 / 无锁）：多进程并行算图并落盘
-                        if render_pool is not None:
+                        # Phase A（无 DB 事务 / 无锁）：优先 Rust rayon 并行算图落盘，其次 Python 多进程池
+                        if rust_bin is not None:
+                            tile_tasks = [
+                                (
+                                    tx,
+                                    ty,
+                                    [
+                                        (int(c["cx"]), int(c["cz"]))  # type: ignore[arg-type]
+                                        for c in chunks_by_tile[(tx, ty)]
+                                    ],
+                                )
+                                for tx, ty in batch_tiles
+                            ]
+
+                            def _on_rust_tile_done() -> None:
+                                _RENDER_PROGRESS.done_tiles += 1
+
+                            rendered_batch = await render_z0_batch_rust(
+                                rust_bin,
+                                mc_world_root=settings.mc_world_root,
+                                map_data_root=settings.map_data_root,
+                                dimension_key=dim_key,
+                                workers=workers,
+                                tile_tasks=tile_tasks,
+                                on_tile_done=_on_rust_tile_done,
+                            )
+                            for _k, (rel_path, _h, created_new, *_rest) in rendered_batch.items():
+                                if created_new:
+                                    batch_created_files.append(rel_path)
+                        elif render_pool is not None:
                             futures = [
                                 loop.run_in_executor(
                                     render_pool,
@@ -1007,6 +1061,8 @@ async def run_render_cycle(
                                 start_child_z=0,
                                 stop_parent_z=-1,
                                 render_pool=render_pool,
+                                rust_bin=rust_bin,
+                                rust_workers=workers,
                             )
                             total_tiles_updated += p_tiles
                             total_versions_created += p_vers
@@ -1053,6 +1109,8 @@ async def run_render_cycle(
                                 start_child_z=-1,
                                 stop_parent_z=PYRAMID_MIN_Z,
                                 render_pool=render_pool,
+                                rust_bin=rust_bin,
+                                rust_workers=workers,
                             )
                             total_tiles_updated += p_tiles
                             total_versions_created += p_vers

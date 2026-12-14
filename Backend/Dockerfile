@@ -1,4 +1,13 @@
+FROM rust:1.85-slim AS rust-builder
+
+WORKDIR /build/pch-anvil-render
+COPY rust/pch-anvil-render/Cargo.toml rust/pch-anvil-render/Cargo.lock* ./
+COPY rust/pch-anvil-render/src ./src
+RUN cargo build --release
+
 FROM python:3.11-slim
+
+COPY --from=rust-builder /build/pch-anvil-render/target/release/pch-anvil-render /usr/local/bin/pch-anvil-render
 
 # 系统包：
 # - git：归档 publisher 把 projects/<id>/ 提交推送到 wiki 内容 git 仓（Phase B）。

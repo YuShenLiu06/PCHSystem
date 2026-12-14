@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field, field_validator
 WaypointVisibility = Literal["public", "personal", "shared"]
 TileTriggerReason = Literal["scheduled", "manual", "client_sync", "rollback"]
 TileStorageKind = Literal["full", "reverse_delta"]
+RenderEngine = Literal["auto", "rust", "python"]
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _DIM_KEY_RE = re.compile(r"^[a-z0-9_.-]+:[a-z0-9_/.-]+$")
@@ -35,6 +36,8 @@ class WorldMapSettings(BaseModel):
     version_retention_count: int = Field(default=20, ge=1, le=500)
     version_retention_days: int = Field(default=30, ge=1, le=3650)
     gc_interval_hours: int = Field(default=24, ge=1, le=720)
+    render_engine: RenderEngine = "auto"
+    rust_renderer_available: bool = False
 
 
 class WorldMapSettingsUpdate(BaseModel):
@@ -46,6 +49,7 @@ class WorldMapSettingsUpdate(BaseModel):
     version_retention_count: Optional[int] = Field(default=None, ge=1, le=500)
     version_retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
     gc_interval_hours: Optional[int] = Field(default=None, ge=1, le=720)
+    render_engine: Optional[RenderEngine] = None
 
 
 class WorldMapStorageStats(BaseModel):

@@ -405,3 +405,84 @@ def test_multiprocess_spawn_workers_render_z0_and_parent(tmp_path: Path):
         assert len(p_hash) == 64
         p_raw = read_tile_bytes(map_data, p_rel)
         assert p_raw is not None and p_raw[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_rust_renderer_bridge_pixel_parity_and_parent_pyramid(tmp_path: Path):
+    """若已构建 pch-anvil-render，验证 Rust 与 Python 渲染像素 100% 一致且父金字塔正常落盘。"""
+    import asyncio
+    import numpy as np
+    import pytest
+    from app.services.worldmap.anvil_renderer import render_z0_tile_png
+    from app.services.worldmap.rust_bridge import (
+        find_rust_renderer_bin,
+        render_parent_batch_rust,
+        render_z0_batch_rust,
+    )
+    from app.services.worldmap.storage import read_tile_bytes
+
+    rust_bin = find_rust_renderer_bin()
+    if rust_bin is None:
+        pytest.skip("pch-anvil-render binary not built in this environment")
+
+    world_root = tmp_path / "world"
+    region_dir = world_root / "region"
+    blocks = [["minecraft:grass_block"] * 16 for _ in range(16)]
+    heights = [[68 + (x // 4) for x in range(16)] for _ in range(16)]
+    for z in range(4, 10):
+        for x in range(4, 10):
+            blocks[z][x] = "minecraft:sand"
+            heights[z][x] = 58
+    chunk_nbt = build_anvil_chunk_nbt(0, 0, blocks, heights, water_level=63)
+    write_anvil_region_for_chunks(region_dir, [(0, 0, chunk_nbt, int(time.time()))])
+
+    py_png, py_mca_cnt, _ = render_z0_tile_png(
+        str(world_root), "minecraft:overworld", 0, 0, [(0, 0)]
+    )
+    assert py_mca_cnt == 1
+
+    map_data = str(tmp_path / "mapdata")
+    progress_hits = 0
+
+    def _on_done() -> None:
+        nonlocal progress_hits
+        progress_hits += 1
+
+    res = asyncio.run(
+        render_z0_batch_rust(
+            rust_bin,
+            mc_world_root=str(world_root),
+            map_data_root=map_data,
+            dimension_key="minecraft:overworld",
+            workers=2,
+            tile_tasks=[(0, 0, [(0, 0)]), (1, 0, [(16, 0)])],
+            on_tile_done=_on_done,
+        )
+    )
+    assert progress_hits == 2
+    assert (0, 0) in res and (1, 0) in res
+    rel0, h0, created0, size0, mca_cnt0, _ = res[(0, 0)]
+    assert created0 is True and size0 > 0 and mca_cnt0 == 1 and len(h0) == 64
+
+    rs_png = read_tile_bytes(map_data, rel0)
+    assert rs_png is not None
+    arr_py = np.asarray(Image.open(io.BytesIO(py_png)).convert("RGBA"), dtype=np.int16)
+    arr_rs = np.asarray(Image.open(io.BytesIO(rs_png)).convert("RGBA"), dtype=np.int16)
+    assert int(np.max(np.abs(arr_py - arr_rs))) == 0
+
+    rel1 = res[(1, 0)][0]
+    parents = asyncio.run(
+        render_parent_batch_rust(
+            rust_bin,
+            map_data_root=map_data,
+            dimension_key="minecraft:overworld",
+            parent_z=-1,
+            workers=2,
+            parent_jobs=[(0, 0, {(0, 0): rel0, (1, 0): rel1}, 2)],
+        )
+    )
+    assert len(parents) == 1
+    ptx, pty, p_rel, p_hash, p_new, p_size, p_chunks = parents[0]
+    assert (ptx, pty) == (0, 0) and p_new is True and p_size > 0 and p_chunks == 2
+    assert len(p_hash) == 64
+    p_raw = read_tile_bytes(map_data, p_rel)
+    assert p_raw is not None and p_raw[:8] == b"\x89PNG\r\n\x1a\n"

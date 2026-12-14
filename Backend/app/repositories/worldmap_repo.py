@@ -45,6 +45,7 @@ from app.schemas.worldmap import (
     WorldMapStorageStats,
 )
 from app.services.worldmap.anvil_renderer import read_waypoint_surface_y
+from app.services.worldmap.rust_bridge import find_rust_renderer_bin
 
 DEFAULT_DIMENSIONS: tuple[tuple[str, str], ...] = (
     ("minecraft:overworld", "主世界"),
@@ -61,6 +62,7 @@ _SETTING_KEYS: dict[str, str] = {
     "version_retention_count": "worldmap.version_retention_count",
     "version_retention_days": "worldmap.version_retention_days",
     "gc_interval_hours": "worldmap.gc_interval_hours",
+    "render_engine": "worldmap.render_engine",
 }
 
 # 客户端上报时间戳防漂移上限：允许超前服务器最多 60s
@@ -144,6 +146,10 @@ async def get_settings_snapshot(session: AsyncSession) -> WorldMapSettings:
     def _get(field: str, default: object) -> object:
         return db_vals.get(_SETTING_KEYS[field], default)
 
+    raw_engine = str(_get("render_engine", s.worldmap_render_engine)).strip().lower()
+    if raw_engine not in ("auto", "rust", "python"):
+        raw_engine = "auto"
+
     return WorldMapSettings(
         sync_enabled=bool(_get("sync_enabled", s.worldmap_sync_enabled)),
         auto_render_enabled=bool(
@@ -167,6 +173,8 @@ async def get_settings_snapshot(session: AsyncSession) -> WorldMapSettings:
         gc_interval_hours=int(
             _get("gc_interval_hours", s.worldmap_gc_interval_hours)
         ),
+        render_engine=raw_engine,  # type: ignore[arg-type]
+        rust_renderer_available=find_rust_renderer_bin(s.worldmap_rust_bin) is not None,
     )
 
 
