@@ -39,6 +39,7 @@ services:
       MAP_DATA_ROOT: /app/mapdata
       MC_WORLD_ROOT: ${MC_WORLD_ROOT:-}
       MC_MODS_ROOT: ${MC_MODS_ROOT:-}
+      WORLDMAP_RENDER_WORKERS: ${WORLDMAP_RENDER_WORKERS:-0}
     ports:
       - "${BACKEND_PORT:-8000}:8000"
     volumes:

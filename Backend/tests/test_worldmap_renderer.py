@@ -312,3 +312,96 @@ def test_mod_block_color_resolver_on_demand_and_negative_cache(tmp_path: Path):
         mc_mods_root=str(mods_dir),
     )
     assert colors2["railways:invisible_gadget"] == (30, 180, 90)
+
+
+def test_resolve_render_workers_clamping():
+    from app.services.worldmap.service import _resolve_render_workers
+
+    auto = _resolve_render_workers(0)
+    assert 1 <= auto <= 4
+    assert _resolve_render_workers(-3) == auto
+    assert _resolve_render_workers(1) == 1
+    assert _resolve_render_workers(6) == 6
+    assert _resolve_render_workers(64) == 8
+
+
+def test_group_and_order_dirty_tiles_aligns_2x2_and_prioritizes_unrendered():
+    from datetime import datetime, timedelta, timezone
+    from app.services.worldmap.service import _group_and_order_dirty_tiles
+
+    base = datetime(2026, 12, 14, 0, 0, tzinfo=timezone.utc)
+    # 组 A (z-1=(0,0)): (0,0) 未渲染 t+10s, (1,1) 已渲染 t+1s -> 组 A 含未渲染，优先级最高且 2 张紧邻
+    # 组 B (z-1=(2,0)): (4,0) 未渲染 t+20s, (5,0) 未渲染 t+25s -> 组 B 次之且 2 张紧邻
+    # 组 C (z-1=(1,0)): (2,0) 已渲染 t+0s (脏) -> 组 C 排最后
+    rows = [
+        (1, 0, 0, 0, 0, 1, base + timedelta(seconds=10), base, None, None, None, True),
+        (2, 32, 0, 2, 0, 1, base, base, base, None, None, True),
+        (3, 64, 0, 4, 0, 1, base + timedelta(seconds=20), base, None, None, None, True),
+        (4, 16, 16, 1, 1, 1, base, base, base + timedelta(seconds=1), None, None, True),
+        (5, 80, 0, 5, 0, 1, base + timedelta(seconds=25), base, None, None, None, True),
+    ]
+    _, ordered = _group_and_order_dirty_tiles(rows, force=False)
+    assert ordered == [(0, 0), (1, 1), (4, 0), (5, 0), (2, 0)]
+
+
+def test_multiprocess_spawn_workers_render_z0_and_parent(tmp_path: Path):
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from app.services.worldmap.service import (
+        _init_render_worker,
+        _render_and_write_parent_worker,
+        _render_and_write_z0_worker,
+    )
+    from app.services.worldmap.storage import read_tile_bytes
+
+    map_data = str(tmp_path / "mapdata")
+    dim = "minecraft:the_end"
+    z0_coords = [(0, 0), (1, 0), (0, 1), (1, 1)]
+
+    with ProcessPoolExecutor(
+        max_workers=2,
+        mp_context=mp.get_context("spawn"),
+        initializer=_init_render_worker,
+    ) as pool:
+        futs = [
+            pool.submit(
+                _render_and_write_z0_worker,
+                "",
+                map_data,
+                "",
+                dim,
+                tx,
+                ty,
+                [(tx * 16, ty * 16)],
+            )
+            for tx, ty in z0_coords
+        ]
+        results = [f.result(timeout=30) for f in futs]
+
+        quadrant_paths: dict[tuple[int, int], str] = {}
+        for tx, ty, rel_path, content_hash, created_new, size_bytes, mca_cnt, _ in results:
+            assert created_new is True
+            assert size_bytes > 0
+            assert mca_cnt == 0
+            assert len(content_hash) == 64
+            raw = read_tile_bytes(map_data, rel_path)
+            assert raw is not None and raw[:8] == b"\x89PNG\r\n\x1a\n"
+            quadrant_paths[(tx, ty)] = rel_path
+
+        parent_res = pool.submit(
+            _render_and_write_parent_worker,
+            map_data,
+            dim,
+            -1,
+            0,
+            0,
+            quadrant_paths,
+        ).result(timeout=30)
+        assert parent_res is not None
+        ptx, pty, p_rel, p_hash, p_new, p_size = parent_res
+        assert (ptx, pty) == (0, 0)
+        assert p_new is True
+        assert p_size > 0
+        assert len(p_hash) == 64
+        p_raw = read_tile_bytes(map_data, p_rel)
+        assert p_raw is not None and p_raw[:8] == b"\x89PNG\r\n\x1a\n"
