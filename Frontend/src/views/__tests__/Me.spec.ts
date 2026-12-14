@@ -314,3 +314,67 @@ describe('Me.vue · 我的上报历史（事件流水，迭代 5）', () => {
     expect(text).not.toContain('尝试')
   })
 })
+
+describe('Me.vue · 玩家身份与数据状态', () => {
+  it('按 active_uuid 标出当前身份，UUID 位于可展开的详情中', async () => {
+    mocks.fetchMe.mockResolvedValueOnce({
+      account: { id: 1, username: 'cloud', is_temporary: false },
+      players: [{ name: 'Cloud1', uuid: 'first' }, { name: 'Cloud2', uuid: 'second' }],
+      active_uuid: 'second',
+    })
+    mocks.getMyConstruction.mockResolvedValueOnce(EMPTY_CONSTRUCTION)
+    const wrapper = mountMe()
+    await flushPromises()
+    const players = wrapper.findAll('.pch-me__players li')
+    expect(players).toHaveLength(2)
+    expect(players[0].text()).not.toContain('当前身份')
+    expect(players[1].text()).toContain('当前身份')
+    expect(players[1].get('details code').text()).toBe('second')
+    expect(players[1].get('details button').attributes('aria-label')).toContain('Cloud2')
+  })
+
+  it('三个接口独立失败和重试，不以空记录代替异常', async () => {
+    mocks.getMyConstruction.mockRejectedValueOnce(new Error()).mockResolvedValueOnce(JOINED_CONSTRUCTION)
+    mocks.getMyConstructionSource.mockRejectedValueOnce(new Error())
+    mocks.getMyReportEvents.mockRejectedValueOnce(new Error())
+    const wrapper = mountMe()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('暂无上报事件')
+    expect(wrapper.text()).not.toContain('当前未加入')
+    const errors = wrapper.findAll('[role="alert"]')
+    expect(errors).toHaveLength(3)
+    expect(errors[0].text()).toContain('当前施工项目加载失败')
+    expect(errors[1].text()).toContain('施工上报源加载失败')
+    expect(errors[2].text()).toContain('上报历史加载失败')
+    await errors[0].get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('中央塔楼')
+    expect(mocks.getMyConstructionSource).toHaveBeenCalledTimes(1)
+    expect(mocks.getMyReportEvents).toHaveBeenCalledTimes(1)
+    await errors[1].get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('官方方块追踪器')
+    expect(mocks.getMyReportEvents).toHaveBeenCalledTimes(1)
+    await errors[2].get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[role="alert"]')).toHaveLength(0)
+    expect(wrapper.text()).toContain('暂无上报事件')
+    expect(mocks.getMyReportEvents).toHaveBeenCalledTimes(2)
+    expect(mocks.getMyConstruction).toHaveBeenCalledTimes(2)
+    expect(mocks.fetchMe).toHaveBeenCalledTimes(1)
+  })
+
+  it('上报历史刷新失败后标明未更新，并保留前次结果', async () => {
+    mocks.getMyConstruction.mockResolvedValueOnce(EMPTY_CONSTRUCTION)
+    mocks.getMyReportEvents.mockResolvedValueOnce([{
+      sheet_title: '海底隧道', action: 'accepted', net_delta: 8, recorded_at: '2026-01-01T12:00:00Z',
+    }]).mockRejectedValueOnce(new Error())
+    const wrapper = mountMe()
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '刷新')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('上报历史未更新')
+    expect(wrapper.text()).toContain('海底隧道')
+    expect(wrapper.text()).toContain('+8')
+  })
+})

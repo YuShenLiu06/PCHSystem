@@ -62,11 +62,12 @@ flowchart LR
 | 身份管理 | `Login.vue`（密码登录）/ `Register.vue`（临时→永久）/ `BindConfirm.vue`（game_init 短码确认）/ `ClaimBind.vue`（web_init 挂接）/ `Me.vue`（账号 + 绑定 UUID 列表 + 昵称）/ `AuthExchange.vue`（token 兑换 + 临时/永久分流） | user-service |
 | 玩家·账号 | 玩家列表、改名过户、白名单状态、Web 账号 | user-service |
 | 项目管理 | 项目列表、立项（上传 `.litematic`）、材料清单、CSV 导出、状态流转、协管员管理面板（`SheetEditor` 内联，owner 增/撤销 + 全员可见列表） | project-service |
-| 提交·积分·榜单 | 积分管理 `ScoringAdmin.vue`（`/admin/scoring`，admin/owner：el-tabs 双 tab「积分流水」（玩家/时间筛选 + 服务端分页）/「玩家积分」（`ScoringBalances.vue` 余额排名，调分后即时刷新；**行点击下钻该账号流水抽屉**——ledger `account_id` 参数 + 共享组件 `ScoreLedgerTable.vue` 双端复用）+ 单条调分弹窗）；提交审计、公开榜单（规划） | scoring-service |
+| 提交·积分·榜单 | 积分管理 `ScoringAdmin.vue` 支持按玩家和时间筛选流水。选择玩家后，`ScoringBalances.vue` 按账号加载明细。管理员先[核对扣分](images/score-confirmation.png)或加分信息，再提交调整。 | scoring-service |
 | 称号管理 | 称号梯度配置、玩家已解锁称号、前缀预览 | title-service |
 | Wiki 同步 | 同步日志、失败重试 | wiki-service |
 | 告警中心 | 告警队列、ack/resolve、转白名单复核 | alert-service |
 | 系统设置 | 积分参数（k/α/β/r）、Service Token 管理 | scoring/title-service |
+| 全服地图 | [公开标点前核对受众和坐标](images/waypoint-publication.png)。共享标点供全服发现和订阅，公共标点全服可见。管理员按当前维度渲染。历史清理使用已保存的全服规则，草稿有变更时须先保存或放弃。 | worldmap |
 
 ## 3. 关键交互流程
 
@@ -77,17 +78,20 @@ sequenceDiagram
     participant L as 负责人
     participant F as frontend
     participant API as project-service
-    L->>F: 填表(类型/积分池/负责人) + 选择 .litematic
-    F->>F: 前端校验(文件类型/大小)
-    F->>API: POST /projects (multipart/form-data)
-    API-->>F: 解析结果预览(材料清单)
-    F->>L: 确认材料清单
-    L->>F: 确认
-    F->>API: PATCH /projects/{id} (draft→active)
+    L->>F: 输入标题，选择投影或蓝图
+    F->>API: POST /parsing/batch
+    API-->>F: 逐文件解析结果
+    F->>L: 预览材料清单
+    L->>F: 核对份数和数量，确认创建
+    F->>API: POST /sheets/from-items
+    API-->>F: 新项目详情
 ```
-- `.litematic` 用 `multipart/form-data` 上传，Element Plus `el-upload` 组件。
+
+[移除文件后的建表清单](images/import-preview.png)只对应本次解析的文件。增删文件后需重新解析。施工图表按每种材料的需求和净放置量计算缺口，玩家占比仅以正净放置量为分母。
 
 ### 3.2 绑定确认（双向流程）
+
+[登录页展开注册说明](images/login-help.png)时保留已填内容和登录后的目标页。绑定列表显示玩家名和当前身份，展开后可以复制 UUID。模组授权页会在手动生成前说明旧码失效。
 
 ```mermaid
 sequenceDiagram
@@ -138,8 +142,8 @@ sequenceDiagram
 - **account 级**：manager 与 owner 锚定 `web_account_id`，同账号任一 UUID 继承权限（R-5 一致）
 
 **协管员管理面板**（`SheetEditor` 内联）：
-- **Owner 可见**：协管员列表 + 增/撤销按钮
-- **全员可见**：协管员列表（display_name 展示）
+- 项目所有者和全局管理员可以添加或撤销协管员。协管员可以退出自己的协管身份。其他玩家只能查看列表。
+- [手机材料清单](images/sheet-collection.png)直接展示缺口。删除、打回或解除已有交付的认领前先说明影响。确认期间操作对象变化时，用户需重新核对。
 - **授予流程**：玩家名联想（el-autocomplete 远程搜索）→ 选中后存 uuid → `POST /sheets/{id}/managers {player_uuid}`
 - **撤销流程**：`DELETE /sheets/{id}/managers {web_account_id}`（self-revoke 需 `player.web_account_id is not null`）
 - **权限矩阵**：详见 [`Docs/architecture/api/sheets.md`](./api/sheets.md) §7.1（M01-M26 全覆盖）

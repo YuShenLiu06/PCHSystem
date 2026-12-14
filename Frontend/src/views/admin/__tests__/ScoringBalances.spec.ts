@@ -138,6 +138,44 @@ describe('ScoringBalances · 行点击下钻抽屉', () => {
     expect(wrapper.text()).toContain('爱丽丝')
   })
 
+  it('玩家的流水按钮只打开一次对应账号的明细', async () => {
+    mockedBalances.mockResolvedValueOnce(BALANCES_PAGE)
+    mockedLedger.mockResolvedValueOnce(LEDGER_PAGE)
+    const wrapper = mountBalances()
+    await flushPromises()
+    await wrapper.get('button[aria-label*="爱丽丝"]').trigger('click')
+    await flushPromises()
+    expect(mockedLedger).toHaveBeenCalledTimes(1)
+    expect(mockedLedger).toHaveBeenCalledWith({ account_id: 7, page: 1, limit: 50 })
+    expect(wrapper.get('.stub-drawer').text()).toContain('收集')
+  })
+
+  it('窄屏选择玩家后能看到变动额、余额和可展开的原因', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    try {
+      mockedBalances.mockResolvedValueOnce(BALANCES_PAGE)
+      mockedLedger.mockResolvedValueOnce(LEDGER_PAGE)
+      const wrapper = mountBalances()
+      await flushPromises()
+      const player = wrapper.findAll('button').find(button => button.text().includes('爱丽丝'))
+      expect(player?.text()).toContain('130.00')
+      await player!.trigger('click')
+      await flushPromises()
+      expect(mockedLedger).toHaveBeenCalledWith({ account_id: 7, page: 1, limit: 50 })
+      const entry = wrapper.get('.stub-drawer details')
+      expect(entry.get('summary').text()).toContain('+3.00')
+      expect(entry.get('summary').text()).toContain('余额 13.00')
+      expect(entry.text()).toContain('收集')
+      wrapper.unmount()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('点击行打开抽屉并按 account_id 查该账号流水（page 重置 1）', async () => {
     mockedBalances.mockResolvedValueOnce(BALANCES_PAGE)
     mockedLedger.mockResolvedValueOnce(LEDGER_PAGE)
@@ -152,6 +190,29 @@ describe('ScoringBalances · 行点击下钻抽屉', () => {
     expect(drawer.text()).toContain('爱丽丝')
     expect(drawer.text()).toContain('130.00')
     expect(drawer.text()).toContain('收集')
+  })
+
+  it('切换到 Bob 后，迟到的爱丽丝流水不会改写抽屉', async () => {
+    mockedBalances.mockResolvedValueOnce(BALANCES_PAGE)
+    let finish!: (page: typeof LEDGER_PAGE) => void
+    mockedLedger.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    mockedLedger.mockResolvedValueOnce({
+      ...LEDGER_PAGE,
+      items: [{ ...LEDGER_PAGE.items[0], account_id: 9, delta: '-5.00', reason: 'manual_adj' }],
+    })
+    const wrapper = mountBalances()
+    await flushPromises()
+    const rows = wrapper.findAll('.stub-row')
+    await rows[0].trigger('click')
+    await rows[1].trigger('click')
+    await flushPromises()
+    const drawer = wrapper.get('.stub-drawer')
+    expect(drawer.text()).toContain('手动修正')
+    finish(LEDGER_PAGE)
+    await flushPromises()
+    expect(drawer.text()).toContain('Bob')
+    expect(drawer.text()).toContain('手动修正')
+    expect(drawer.text()).not.toContain('收集')
   })
 
   it('换行重开即重载（新 account_id 重新查询，page 归 1）', async () => {

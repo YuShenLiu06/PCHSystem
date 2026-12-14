@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import { claimBind } from '../../api/identity'
 import { useAuthStore } from '../../stores/auth'
 import { extractApiError } from '../../utils/error'
-import BrandLogo from '../../components/BrandLogo.vue'
+import './identity.css'
 
 const router = useRouter()
 const auth = useAuthStore()
@@ -19,6 +19,7 @@ const MIN_PASSWORD = 8
 const MAX_PASSWORD = 128
 
 async function onClaim(): Promise<void> {
+  if (loading.value) return
   const trimmedUsername = username.value.trim()
   if (!USERNAME_REGEX.test(trimmedUsername)) {
     ElMessage.warning('用户名需 3-32 位，仅支持字母、数字、下划线、连字符')
@@ -56,64 +57,30 @@ function goToRegister(): void {
 </script>
 
 <template>
-  <div class="pch-claim">
-    <BrandLogo class="pch-claim__logo" :height="40" />
-    <el-card>
-      <template #header>绑定已有账号</template>
-      <p class="pch-claim__lead">把当前临时会话挂接到已有的永久账号。</p>
-      <el-form label-width="72px">
-        <el-form-item label="用户名">
-          <el-input
-            v-model="username"
-            placeholder="3-32 位，字母/数字/下划线/连字符"
-            maxlength="32"
-            autocomplete="username"
-            @keyup.enter="onClaim"
-          />
-        </el-form-item>
-        <el-form-item label="密码">
-          <el-input
-            v-model="password"
-            type="password"
-            placeholder="8-128 位"
-            maxlength="128"
-            show-password
-            autocomplete="current-password"
-            @keyup.enter="onClaim"
-          />
-        </el-form-item>
-        <el-form-item>
-          <div class="pch-claim__actions">
-            <el-button type="primary" :loading="loading" @click="onClaim">绑定</el-button>
-            <el-button text @click="goToRegister">改为注册新账号</el-button>
-          </div>
-        </el-form-item>
-      </el-form>
-    </el-card>
-  </div>
+  <el-card class="pch-identity">
+    <template #header>绑定已有账号</template>
+    <p class="pch-identity__lead">将游戏身份 <strong>{{ auth.player?.name || '当前玩家' }}</strong> 绑定到下方账号，绑定后将登录该账号</p>
+    <el-form label-position="top" @submit.prevent="onClaim">
+      <el-form-item label="用户名">
+        <el-input
+          v-model="username"
+          maxlength="32"
+          autocomplete="username"
+        />
+      </el-form-item>
+      <el-form-item label="密码">
+        <el-input
+          v-model="password"
+          type="password"
+          maxlength="128"
+          show-password
+          autocomplete="current-password"
+        />
+      </el-form-item>
+      <div class="pch-identity__actions">
+        <el-button type="primary" :loading="loading" native-type="submit">绑定并登录</el-button>
+        <el-button text @click="goToRegister">改为注册新账号</el-button>
+      </div>
+    </el-form>
+  </el-card>
 </template>
-
-<style scoped>
-.pch-claim {
-  display: flex;
-  flex-direction: column;
-  gap: var(--pch-space-4);
-}
-
-.pch-claim__logo {
-  align-self: center;
-}
-
-.pch-claim__lead {
-  margin-bottom: var(--pch-space-4);
-  color: var(--pch-text-muted);
-  font-size: var(--pch-text-sm);
-}
-
-.pch-claim__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--pch-space-2);
-  align-items: center;
-}
-</style>

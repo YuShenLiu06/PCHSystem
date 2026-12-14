@@ -92,11 +92,13 @@ const option = computed<Option>(() => {
       },
     },
     legend: { ...theme.value.legend, type: 'scroll', top: 0 },
-    grid: { left: 40, right: 20, top: 40, bottom: 30, containLabel: true },
+    grid: { left: 8, right: 20, top: 60, bottom: 16, containLabel: true },
     // xAxis 范围 = 施工开始 → 当前/归档：min/max 由父组件透传（null/undefined 时自动）
     xAxis: {
       ...theme.value.axis,
       type: 'time',
+      splitNumber: 4,
+      axisLabel: { ...(theme.value.axis.axisLabel as object), hideOverlap: true },
       min: props.startTime ?? undefined,
       max: props.endTime ?? undefined,
       // 时序轴不画横向分隔虚线（与 yAxis 的重叠成网格噪声）
@@ -126,6 +128,6 @@ const option = computed<Option>(() => {
     v-else
     :option="option"
     autoresize
-    style="height: 300px;"
+    style="height: 320px;"
   />
 </template>
