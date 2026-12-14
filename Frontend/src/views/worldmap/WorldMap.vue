@@ -196,7 +196,7 @@ const settingsForm = reactive({
   version_retention_count: 20,
   version_retention_days: 30,
   gc_interval_hours: 24,
-  render_engine: 'auto' as 'auto' | 'rust' | 'python',
+  render_engine: undefined as WorldMapSettings['render_engine'],
 })
 const savedSettings = ref<WorldMapSettings | null>(null)
 const settingsLoading = ref(false)
@@ -207,7 +207,7 @@ const settingsDirty = computed(() => {
 })
 
 function applySettings(settings: WorldMapSettings): void {
-  savedSettings.value = { ...settings, render_engine: settings.render_engine ?? 'auto' }
+  savedSettings.value = { ...settings }
   for (const key of Object.keys(settingsForm) as (keyof typeof settingsForm)[]) {
     Object.assign(settingsForm, { [key]: savedSettings.value[key] })
   }
@@ -1471,7 +1471,7 @@ onBeforeUnmount(() => {
         <el-form-item label="启用固定周期覆盖">
           <el-switch v-model="settingsForm.auto_render_enabled" />
         </el-form-item>
-        <el-form-item label="渲染引擎">
+        <el-form-item v-if="savedSettings.render_engine" label="渲染引擎">
           <div class="wm-engine">
             <el-select v-model="settingsForm.render_engine" class="wm-engine-select">
               <el-option label="自动（优先 Rust）" value="auto" />
