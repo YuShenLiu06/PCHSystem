@@ -31,6 +31,13 @@ import {
   type ClusterMarker,
   type MapMarkerItem,
 } from '../../utils/worldmapCluster'
+import {
+  applyPinchTransform,
+  createPinchAnchor,
+  zoomAroundScreenPoint,
+  type PinchAnchor,
+  type ScreenPoint,
+} from '../../utils/worldmapGestures'
 
 const props = defineProps<{
   dimensionKey: string
@@ -104,15 +111,23 @@ let latestViewport: {
   maxTy: number
 } | null = null
 
-// 拖拽状态
-let dragging = false
-let dragMoved = false
+// 多指手势状态：支持单指平移、双指捏合缩放 + 同步平移、2→1 指无缝交接与双击放大
+const activePointers = new Map<number, ScreenPoint>()
+let gestureMode: 'idle' | 'pan' | 'pinch' = 'idle'
+let panPointerId: number | null = null
+let gestureMoved = false
+let hadMultiTouch = false
 let dragStartX = 0
 let dragStartY = 0
 let dragOrigCenterX = 0
 let dragOrigCenterZ = 0
+let pinchAnchor: PinchAnchor | null = null
+let lastTouchTap: { time: number; x: number; y: number } | null = null
 
-// 鼠标悬停状态（近景精确到区块贡献者；远景自动降级为瓦片级概览，0 额外请求）
+const DOUBLE_TAP_MS = 280
+const DOUBLE_TAP_DIST_PX = 28
+
+// 鼠标悬停 / 触屏轻点查询状态（近景精确到区块贡献者；远景自动降级为瓦片级概览，0 额外请求）
 const hoverState = ref<{
   sx: number
   sy: number
@@ -122,6 +137,7 @@ const hoverState = ref<{
   cz: number
   chunk: ChunkAttribution | null
   tileFallback: TileEntry | null
+  fromTouch?: boolean
 } | null>(null)
 
 const activeZoom = computed<PyramidZoom>(() => selectPyramidZoom(props.camera.pxPerBlock))
@@ -668,70 +684,204 @@ function findTileAtBlock(bx: number, bz: number): TileEntry | null {
   return activeTileIndex.value.get(tileKey(z, tx, ty)) ?? null
 }
 
-function updateHoverFromEvent(e: PointerEvent): void {
+function getLocalPoint(e: PointerEvent): ScreenPoint | null {
   const rect = canvasRef.value?.getBoundingClientRect()
-  if (!rect) return
-  const sx = e.clientX - rect.left
-  const sy = e.clientY - rect.top
+  if (!rect) return null
+  return {
+    x: e.clientX - rect.left,
+    y: e.clientY - rect.top,
+  }
+}
+
+function updateHoverAtPoint(sx: number, sy: number, fromTouch = false): void {
   const { bx, bz } = screenToWorld(sx, sy, props.camera, viewWidth.value, viewHeight.value)
   const { cx, cz } = blockToChunk(bx, bz)
   const chunk =
     detailLevel.value === 'chunk' ? (props.chunkMetaMap.get(chunkKey(cx, cz)) ?? null) : null
   const tileFallback = detailLevel.value !== 'chunk' ? findTileAtBlock(bx, bz) : null
-  hoverState.value = { sx, sy, bx, bz, cx, cz, chunk, tileFallback }
+  hoverState.value = { sx, sy, bx, bz, cx, cz, chunk, tileFallback, fromTouch }
   scheduleDraw()
 }
 
-function onPointerDown(e: PointerEvent): void {
-  if (e.button !== 0) return
-  openClusterId.value = null
-  dragging = true
-  dragMoved = false
-  dragStartX = e.clientX
-  dragStartY = e.clientY
+function updateHoverFromEvent(e: PointerEvent): void {
+  const pt = getLocalPoint(e)
+  if (!pt) return
+  updateHoverAtPoint(pt.x, pt.y, false)
+}
+
+function startPanWithPointer(pointerId: number, pt: ScreenPoint): void {
+  gestureMode = 'pan'
+  panPointerId = pointerId
+  dragStartX = pt.x
+  dragStartY = pt.y
   dragOrigCenterX = props.camera.centerX
   dragOrigCenterZ = props.camera.centerZ
-  canvasRef.value?.setPointerCapture(e.pointerId)
+}
+
+function startPinchFromActivePointers(): void {
+  const pts = Array.from(activePointers.values())
+  if (pts.length < 2) return
+  gestureMode = 'pinch'
+  panPointerId = null
+  gestureMoved = true
+  hadMultiTouch = true
+  lastTouchTap = null
+  if (hoverState.value) {
+    hoverState.value = null
+    scheduleDraw()
+  }
+  pinchAnchor = createPinchAnchor(
+    pts[0],
+    pts[1],
+    props.camera,
+    viewWidth.value,
+    viewHeight.value,
+  )
+}
+
+function onPointerDown(e: PointerEvent): void {
+  if (e.pointerType === 'mouse' && e.button !== 0) return
+  const pt = getLocalPoint(e)
+  if (!pt) return
+
+  openClusterId.value = null
+  activePointers.set(e.pointerId, pt)
+  try {
+    canvasRef.value?.setPointerCapture(e.pointerId)
+  } catch {
+    // 忽略合成事件或不支持 capture 的环境
+  }
+
+  if (activePointers.size === 1) {
+    gestureMoved = false
+    hadMultiTouch = false
+    pinchAnchor = null
+    startPanWithPointer(e.pointerId, pt)
+  } else if (activePointers.size === 2) {
+    startPinchFromActivePointers()
+  }
 }
 
 function onPointerMove(e: PointerEvent): void {
-  if (dragging) {
-    const dx = e.clientX - dragStartX
-    const dy = e.clientY - dragStartY
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragMoved = true
+  const pt = getLocalPoint(e)
+  if (!pt) return
+
+  if (activePointers.has(e.pointerId)) {
+    activePointers.set(e.pointerId, pt)
+  }
+
+  if (gestureMode === 'pinch' && activePointers.size >= 2 && pinchAnchor) {
+    const pts = Array.from(activePointers.values())
+    const nextCam = applyPinchTransform(
+      pinchAnchor,
+      pts[0],
+      pts[1],
+      viewWidth.value,
+      viewHeight.value,
+    )
+    emit('update:camera', nextCam)
+    return
+  }
+
+  if (gestureMode === 'pan' && panPointerId === e.pointerId) {
+    const dx = pt.x - dragStartX
+    const dy = pt.y - dragStartY
+    const threshold = e.pointerType === 'touch' ? 5 : 3
+    if (Math.abs(dx) > threshold || Math.abs(dy) > threshold) {
+      gestureMoved = true
+      if (e.pointerType === 'touch' && hoverState.value) {
+        hoverState.value = null
+      }
+    }
     emit('update:camera', {
       ...props.camera,
       centerX: dragOrigCenterX - dx / props.camera.pxPerBlock,
       centerZ: dragOrigCenterZ - dy / props.camera.pxPerBlock,
     })
   }
-  updateHoverFromEvent(e)
+
+  // 触屏拖动/捏合期间不弹鼠标悬浮卡，避免手指遮挡与卡死在屏幕上
+  if (e.pointerType !== 'touch') {
+    updateHoverFromEvent(e)
+  }
 }
 
-function onPointerUp(e: PointerEvent): void {
-  if (!dragging) return
-  dragging = false
+function finishPointer(e: PointerEvent, cancelled: boolean): void {
+  if (!activePointers.has(e.pointerId)) return
+  const pt = getLocalPoint(e) ?? activePointers.get(e.pointerId) ?? null
+  activePointers.delete(e.pointerId)
   try {
     canvasRef.value?.releasePointerCapture(e.pointerId)
   } catch {
     // 忽略未捕获情况
   }
-  if (!dragMoved && props.pickCoordMode) {
-    const rect = canvasRef.value?.getBoundingClientRect()
-    if (rect) {
-      const { bx, bz } = screenToWorld(
-        e.clientX - rect.left,
-        e.clientY - rect.top,
-        props.camera,
-        viewWidth.value,
-        viewHeight.value,
+
+  // 2 指松开 1 指时无缝交接给剩余手指继续平移，相机绝不跳变
+  if (activePointers.size === 1) {
+    const firstRemaining = activePointers.entries().next().value as
+      | [number, ScreenPoint]
+      | undefined
+    pinchAnchor = null
+    if (firstRemaining) {
+      startPanWithPointer(firstRemaining[0], firstRemaining[1])
+      gestureMoved = true
+      hadMultiTouch = true
+    }
+    return
+  }
+
+  if (activePointers.size >= 2) {
+    startPinchFromActivePointers()
+    return
+  }
+
+  gestureMode = 'idle'
+  panPointerId = null
+  pinchAnchor = null
+
+  if (cancelled || gestureMoved || hadMultiTouch || !pt) return
+
+  if (props.pickCoordMode) {
+    const { bx, bz } = screenToWorld(pt.x, pt.y, props.camera, viewWidth.value, viewHeight.value)
+    emit('pick-coord', { x: bx, z: bz })
+    return
+  }
+
+  if (e.pointerType === 'touch') {
+    const now = Date.now()
+    if (
+      lastTouchTap &&
+      now - lastTouchTap.time <= DOUBLE_TAP_MS &&
+      Math.hypot(pt.x - lastTouchTap.x, pt.y - lastTouchTap.y) <= DOUBLE_TAP_DIST_PX
+    ) {
+      lastTouchTap = null
+      hoverState.value = null
+      emit(
+        'update:camera',
+        zoomAroundScreenPoint(props.camera, pt.x, pt.y, viewWidth.value, viewHeight.value, 1.65),
       )
-      emit('pick-coord', { x: bx, z: bz })
+      return
+    }
+    lastTouchTap = { time: now, x: pt.x, y: pt.y }
+    if (hoverState.value?.fromTouch) {
+      hoverState.value = null
+      scheduleDraw()
+    } else {
+      updateHoverAtPoint(pt.x, pt.y, true)
     }
   }
 }
 
-function onPointerLeave(): void {
+function onPointerUp(e: PointerEvent): void {
+  finishPointer(e, false)
+}
+
+function onPointerCancel(e: PointerEvent): void {
+  finishPointer(e, true)
+}
+
+function onPointerLeave(e: PointerEvent): void {
+  if (e.pointerType === 'touch') return
   hoverState.value = null
   scheduleDraw()
 }
@@ -743,19 +893,15 @@ function onWheel(e: WheelEvent): void {
   if (!rect) return
   const sx = e.clientX - rect.left
   const sy = e.clientY - rect.top
-  const before = {
-    x: props.camera.centerX + (sx - viewWidth.value / 2) / props.camera.pxPerBlock,
-    z: props.camera.centerZ + (sy - viewHeight.value / 2) / props.camera.pxPerBlock,
-  }
   const factor = e.deltaY < 0 ? 1.25 : 0.8
-  const nextScale = Math.min(16, Math.max(0.04, props.camera.pxPerBlock * factor))
-  const nextCenterX = before.x - (sx - viewWidth.value / 2) / nextScale
-  const nextCenterZ = before.z - (sy - viewHeight.value / 2) / nextScale
-  emit('update:camera', {
-    centerX: nextCenterX,
-    centerZ: nextCenterZ,
-    pxPerBlock: nextScale,
-  })
+  emit(
+    'update:camera',
+    zoomAroundScreenPoint(props.camera, sx, sy, viewWidth.value, viewHeight.value, factor),
+  )
+}
+
+function preventSafariGesture(e: Event): void {
+  e.preventDefault()
 }
 
 let resizeObserver: ResizeObserver | null = null
@@ -781,6 +927,9 @@ onMounted(() => {
     updateSize()
     resizeObserver = new ResizeObserver(updateSize)
     resizeObserver.observe(containerRef.value)
+    // 阻止 iOS Safari 原生双指页面缩放抢占画布手势
+    containerRef.value.addEventListener('gesturestart', preventSafariGesture, { passive: false })
+    containerRef.value.addEventListener('gesturechange', preventSafariGesture, { passive: false })
   }
   // 监听暗/亮主题切换刷新色值缓存并重绘画布
   themeObserver = new MutationObserver(() => {
@@ -800,6 +949,9 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeyDown)
   if (rafId) cancelAnimationFrame(rafId)
   if (viewportTimer !== null) window.clearTimeout(viewportTimer)
+  containerRef.value?.removeEventListener('gesturestart', preventSafariGesture)
+  containerRef.value?.removeEventListener('gesturechange', preventSafariGesture)
+  activePointers.clear()
   resizeObserver?.disconnect()
   themeObserver?.disconnect()
   for (const item of bitmapCache.values()) {
@@ -868,6 +1020,7 @@ watch(
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
+      @pointercancel="onPointerCancel"
       @pointerleave="onPointerLeave"
       @wheel="onWheel"
     />
@@ -977,16 +1130,26 @@ watch(
       </div>
     </div>
 
-    <!-- 鼠标滑过贡献者与区块归属实时悬浮卡片 -->
+    <!-- 鼠标滑过 / 触屏轻点贡献者与区块归属悬浮卡片 -->
     <div
       v-if="hoverState && !openCluster"
       class="wm-hover-card"
-      :style="tooltipStyle"
+      :class="{ 'is-touch-card': hoverState.fromTouch }"
+      :style="hoverState.fromTouch ? undefined : tooltipStyle"
       data-testid="chunk-hover-tooltip"
     >
       <div class="wm-hover-card__coords">
         <span>方块 {{ hoverState.bx }}, {{ hoverState.bz }}</span>
         <span class="wm-hover-card__chunk">区块 ({{ hoverState.cx }}, {{ hoverState.cz }})</span>
+        <button
+          v-if="hoverState.fromTouch"
+          type="button"
+          class="wm-hover-card__close"
+          aria-label="关闭区块信息"
+          @click.stop="hoverState = null"
+        >
+          ×
+        </button>
       </div>
       <template v-if="hoverState.chunk">
         <div class="wm-hover-card__contrib">
@@ -1035,15 +1198,20 @@ watch(
 
     <!-- 左下角坐标与缩放 LOD 状态条 -->
     <div class="wm-hud-bottom" data-testid="map-lod-hud">
-      <span class="wm-mono">
+      <span class="wm-mono wm-hud-bottom__coords">
         {{
           hoverState
             ? `X: ${hoverState.bx}  Z: ${hoverState.bz}  |  Chunk (${hoverState.cx}, ${hoverState.cz})`
             : `中心 X: ${Math.round(camera.centerX)}  Z: ${Math.round(camera.centerZ)}`
         }}
       </span>
-      <span class="wm-mono">{{ detailLevelLabel(detailLevel) }} (z{{ activeZoom }}) · {{ camera.pxPerBlock.toFixed(2) }} px/格</span>
-      <span v-if="activeTileIndex.size > 0" class="wm-mono">本层 {{ activeTileIndex.size }} 瓦片</span>
+      <span class="wm-mono wm-hud-bottom__lod">
+        {{ detailLevelLabel(detailLevel) }} (z{{ activeZoom }}) · {{ camera.pxPerBlock.toFixed(2) }} px/格
+      </span>
+      <span class="wm-mono wm-hud-bottom__zoom-short">z{{ activeZoom }}</span>
+      <span v-if="activeTileIndex.size > 0" class="wm-mono wm-hud-bottom__tiles">
+        本层 {{ activeTileIndex.size }} 瓦片
+      </span>
     </div>
 
     <!-- 选点模式提示条 -->
@@ -1062,6 +1230,9 @@ watch(
   overflow: hidden;
   background-color: var(--pch-bg);
   user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  overscroll-behavior: none;
 }
 
 .wm-canvas-wrap.is-picking .wm-canvas {
@@ -1429,6 +1600,26 @@ watch(
   color: var(--pch-text-muted);
 }
 
+.wm-hover-card.is-touch-card {
+  pointer-events: auto;
+  left: 50%;
+  bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  width: min(296px, calc(100% - 24px));
+  background-color: color-mix(in srgb, var(--pch-bg-panel) 94%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.wm-hover-card__close {
+  border: none;
+  background: none;
+  color: var(--pch-text-muted);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
 .wm-hud-bottom {
   position: absolute;
   left: var(--pch-space-3);
@@ -1436,14 +1627,20 @@ watch(
   z-index: 15;
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: var(--pch-space-3);
   padding: 4px 10px;
   border-radius: var(--pch-radius-sm);
   border: 1px solid var(--pch-hairline);
-  background-color: var(--pch-bg-panel);
+  background-color: color-mix(in srgb, var(--pch-bg-panel) 88%, transparent);
+  backdrop-filter: blur(6px);
   color: var(--pch-text-muted);
   font-size: var(--pch-text-xs);
   pointer-events: none;
+}
+
+.wm-hud-bottom__zoom-short {
+  display: none;
 }
 
 .wm-pick-banner {
@@ -1460,10 +1657,50 @@ watch(
   font-size: var(--pch-text-xs);
   font-weight: 500;
   box-shadow: var(--pch-shadow-accent);
+  white-space: nowrap;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .wm-mono {
   font-family: var(--pch-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 820px) {
+  .wm-hud-bottom {
+    left: var(--pch-space-2);
+    bottom: calc(var(--pch-space-2) + env(safe-area-inset-bottom, 0px));
+    gap: 6px;
+    padding: 3px 8px;
+    font-size: var(--pch-text-2xs);
+    max-width: calc(100% - 132px);
+    flex-wrap: nowrap;
+  }
+
+  .wm-hud-bottom__coords {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .wm-hud-bottom__lod,
+  .wm-hud-bottom__tiles {
+    display: none;
+  }
+
+  .wm-hud-bottom__zoom-short {
+    display: inline;
+    color: var(--pch-text-strong);
+    font-weight: 600;
+    flex: 0 0 auto;
+  }
+
+  .wm-pick-banner {
+    top: 52px;
+    padding: 5px 10px;
+    font-size: var(--pch-text-2xs);
+  }
 }
 </style>

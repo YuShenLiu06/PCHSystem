@@ -42,6 +42,7 @@ import {
   type MapDetailLevel,
   type PyramidZoom,
 } from '../../utils/worldmapCoords'
+import { clampScale } from '../../utils/worldmapGestures'
 
 const auth = useAuthStore()
 const isAdmin = computed(
@@ -57,8 +58,17 @@ const waypoints = ref<WaypointItem[]>([])
 const versions = ref<TileVersionEntry[]>([])
 const recentRuns = ref<RenderRunBrief[]>([])
 
+const MOBILE_MEDIA_QUERY = '(max-width: 820px)'
+const isMobile = ref(
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(MOBILE_MEDIA_QUERY).matches
+    : false,
+)
+let mobileMediaQueryList: MediaQueryList | null = null
+
 const sidebarTab = ref<'waypoints' | 'versions'>('waypoints')
-const showSidebar = ref(true)
+const showSidebar = ref(!isMobile.value)
+const mobileToolsOpen = ref(false)
 const showChunkGrid = ref(true)
 const pickCoordMode = ref(false)
 const visibilityFilter = ref<'all' | 'subscribed' | WaypointVisibility>('all')
@@ -218,6 +228,13 @@ const waypointCounts = computed(() => {
   }
   return { all: waypoints.value.length, public: pub, personal: priv, shared, subscribed }
 })
+
+function zoomBy(factor: number): void {
+  camera.value = {
+    ...camera.value,
+    pxPerBlock: clampScale(camera.value.pxPerBlock * factor),
+  }
+}
 
 function centerCameraOnDimension(dim: DimensionSummary | null): void {
   if (
@@ -488,6 +505,9 @@ function flyToWaypoint(wp: WaypointItem): void {
     centerZ: wp.z + 0.5,
     pxPerBlock: Math.max(camera.value.pxPerBlock, 2.5),
   }
+  if (isMobile.value) {
+    showSidebar.value = false
+  }
 }
 
 function previewTileVersion(ver: TileVersionEntry): void {
@@ -523,6 +543,9 @@ function previewTileVersion(ver: TileVersionEntry): void {
     centerX,
     centerZ,
     pxPerBlock: Math.max(camera.value.pxPerBlock, 2.2),
+  }
+  if (isMobile.value) {
+    showSidebar.value = false
   }
 }
 
@@ -697,7 +720,20 @@ watch(currentDim, async () => {
   await loadViewportChunks()
 })
 
+function onViewportMediaChange(e: MediaQueryListEvent): void {
+  isMobile.value = e.matches
+  mobileToolsOpen.value = false
+  if (e.matches) {
+    showSidebar.value = false
+  }
+}
+
 onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mobileMediaQueryList = window.matchMedia(MOBILE_MEDIA_QUERY)
+    isMobile.value = mobileMediaQueryList.matches
+    mobileMediaQueryList.addEventListener('change', onViewportMediaChange)
+  }
   void loadAll(true)
   if (isAdmin.value) {
     void getRenderProgress()
@@ -713,6 +749,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  mobileMediaQueryList?.removeEventListener('change', onViewportMediaChange)
   stopRenderPoll()
 })
 </script>
@@ -818,23 +855,219 @@ onBeforeUnmount(() => {
       </el-button>
     </div>
 
-    <!-- 主工作区：画布 + 右侧标点/版本抽屉 -->
+    <!-- 主工作区：画布 + 悬浮控图控件 + 侧栏（移动端为底部抽屉） -->
     <div class="wm-body">
-      <MapCanvas
-        v-model:camera="camera"
-        :dimension-key="currentDim"
-        :tiles-by-zoom="tilesByZoom"
-        :chunk-meta-map="chunkMetaMap"
-        :waypoints="visibleWaypoints"
-        :show-chunk-grid="showChunkGrid"
-        :pick-coord-mode="pickCoordMode"
-        :preview-version="previewVersion"
-        @viewport-change="onViewportChange"
-        @pick-coord="openCreateWaypoint"
-        @select-waypoint="flyToWaypoint"
+      <div class="wm-stage">
+        <MapCanvas
+          v-model:camera="camera"
+          :dimension-key="currentDim"
+          :tiles-by-zoom="tilesByZoom"
+          :chunk-meta-map="chunkMetaMap"
+          :waypoints="visibleWaypoints"
+          :show-chunk-grid="showChunkGrid"
+          :pick-coord-mode="pickCoordMode"
+          :preview-version="previewVersion"
+          @viewport-change="onViewportChange"
+          @pick-coord="openCreateWaypoint"
+          @select-waypoint="flyToWaypoint"
+        />
+
+        <!-- 移动端顶部悬浮：维度切换与渲染进度（不占独立工具条高度） -->
+        <div class="wm-mobile-top" data-testid="worldmap-mobile-top">
+          <div
+            v-if="(overview?.dimensions.length ?? 0) > 0"
+            class="wm-dim-tabs wm-dim-tabs--floating"
+            role="tablist"
+            aria-label="维度切换"
+          >
+            <button
+              v-for="dim in overview?.dimensions ?? []"
+              :key="dim.dimension_key"
+              type="button"
+              class="wm-dim-btn"
+              :class="{ 'is-active': dim.dimension_key === currentDim }"
+              @click="currentDim = dim.dimension_key"
+            >
+              {{ dim.display_name }}
+            </button>
+          </div>
+
+          <div
+            v-if="renderProgress && renderProgress.running"
+            class="wm-render-progress-pill wm-render-progress-pill--floating"
+            :title="renderPhaseLabel"
+          >
+            <span class="wm-render-progress-pill__label">{{ renderProgressPercent }}%</span>
+          </div>
+        </div>
+
+        <!-- 画布右侧悬浮控制条：放大/缩小（全端可用）+ 移动端快捷操作与更多工具 -->
+        <div class="wm-map-controls" data-testid="worldmap-zoom-controls">
+          <div class="wm-fab-group">
+            <button
+              type="button"
+              class="wm-fab"
+              aria-label="放大地图"
+              title="放大"
+              data-testid="btn-zoom-in"
+              @click="zoomBy(1.4)"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              class="wm-fab"
+              aria-label="缩小地图"
+              title="缩小"
+              data-testid="btn-zoom-out"
+              @click="zoomBy(1 / 1.4)"
+            >
+              −
+            </button>
+          </div>
+
+          <div class="wm-fab-group wm-fab-group--mobile-only">
+            <button
+              type="button"
+              class="wm-fab"
+              aria-label="居中到地图中心"
+              title="居中"
+              data-testid="btn-mobile-center"
+              @click="centerCameraOnDimension(currentDimSummary)"
+            >
+              ◎
+            </button>
+            <button
+              type="button"
+              class="wm-fab"
+              :class="{ 'is-active': pickCoordMode }"
+              aria-label="地图选点建标"
+              :aria-pressed="pickCoordMode"
+              title="地图选点建标"
+              data-testid="btn-mobile-pick"
+              @click="pickCoordMode = !pickCoordMode"
+            >
+              ⊕
+            </button>
+            <button
+              type="button"
+              class="wm-fab"
+              :class="{ 'is-active': mobileToolsOpen }"
+              aria-label="更多地图工具"
+              :aria-expanded="mobileToolsOpen"
+              title="更多工具"
+              data-testid="btn-mobile-more"
+              @click="mobileToolsOpen = !mobileToolsOpen"
+            >
+              ⋯
+            </button>
+          </div>
+        </div>
+
+        <!-- 移动端「更多工具」悬浮菜单（保留网格、刷新、状态与管理员功能） -->
+        <div
+          v-if="mobileToolsOpen"
+          class="wm-mobile-tools-backdrop"
+          @click="mobileToolsOpen = false"
+        />
+        <div
+          v-if="mobileToolsOpen"
+          class="wm-mobile-tools-menu"
+          data-testid="worldmap-mobile-tools"
+        >
+          <div v-if="currentDimSummary" class="wm-mobile-tools__meta">
+            <span>
+              已点亮 <strong>{{ currentDimSummary.lit_chunk_count }}</strong> 区块 ·
+              <strong>{{ currentDimSummary.tile_count_z0 }}</strong> 瓦片
+            </span>
+            <span class="wm-mono">rev {{ currentDimSummary.head_revision }}</span>
+          </div>
+          <div v-if="overview" class="wm-mobile-tools__sub">
+            {{
+              overview.settings.auto_render_enabled
+                ? `每 ${overview.settings.refresh_interval_seconds}s 自动覆盖`
+                : '定时覆盖已暂停'
+            }}
+            <template v-if="overview.next_scheduled_at">
+              · 下次 {{ formatMapTime(overview.next_scheduled_at) }}
+            </template>
+          </div>
+
+          <div class="wm-mobile-tools__list">
+            <button
+              type="button"
+              class="wm-mobile-tool-item"
+              data-testid="btn-mobile-grid"
+              @click="showChunkGrid = !showChunkGrid; mobileToolsOpen = false"
+            >
+              <span>{{ showChunkGrid ? '隐藏区块网格' : '显示区块网格' }}</span>
+              <span class="wm-mobile-tool-item__state">{{ showChunkGrid ? '开' : '关' }}</span>
+            </button>
+            <button
+              type="button"
+              class="wm-mobile-tool-item"
+              :disabled="loading"
+              data-testid="btn-mobile-refresh"
+              @click="mobileToolsOpen = false; loadAll(false)"
+            >
+              <span>{{ loading ? '正在刷新…' : '刷新地图数据' }}</span>
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="wm-mobile-tool-item wm-mobile-tool-item--accent"
+              :disabled="renderingNow"
+              data-testid="btn-mobile-render-now"
+              @click="mobileToolsOpen = false; runManualRender()"
+            >
+              <span>{{ renderingNow ? '后台渲染中…' : '立即渲染世界' }}</span>
+            </button>
+            <button
+              v-if="isAdmin"
+              type="button"
+              class="wm-mobile-tool-item"
+              data-testid="btn-mobile-settings"
+              @click="mobileToolsOpen = false; openSettingsDialog()"
+            >
+              <span>定时与渲染设置</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 移动端右下角悬浮按钮：展开标点/版本底部抽屉 -->
+        <button
+          v-if="!showSidebar"
+          type="button"
+          class="wm-mobile-sheet-trigger"
+          data-testid="btn-mobile-sidebar"
+          @click="showSidebar = true; mobileToolsOpen = false"
+        >
+          <span>标点 {{ waypointCounts.all }}</span>
+          <span class="wm-mobile-sheet-trigger__sep">·</span>
+          <span>版本 {{ versions.length }}</span>
+        </button>
+      </div>
+
+      <div
+        v-if="showSidebar && isMobile"
+        class="wm-sheet-backdrop"
+        data-testid="worldmap-sheet-backdrop"
+        @click="showSidebar = false"
       />
 
       <aside v-if="showSidebar" class="wm-sidebar" data-testid="worldmap-sidebar">
+        <div class="wm-sidebar__sheet-bar">
+          <span class="wm-sidebar__grabber" aria-hidden="true" />
+          <button
+            type="button"
+            class="wm-sidebar__close"
+            aria-label="收起面板"
+            data-testid="btn-close-sidebar"
+            @click="showSidebar = false"
+          >
+            收起
+          </button>
+        </div>
         <div class="wm-sidebar__tabs">
           <button
             type="button"
@@ -1045,7 +1278,7 @@ onBeforeUnmount(() => {
     <el-dialog
       v-model="wpDialogOpen"
       :title="editingWaypoint ? '编辑地图标点' : '新建地图标点'"
-      width="440px"
+      width="min(440px, 92vw)"
     >
       <el-alert
         v-if="waypointConflict"
@@ -1137,8 +1370,12 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <!-- 管理员：固定时间覆盖与服务器地图渲染设置弹窗 -->
-    <el-dialog v-model="settingsDialogOpen" title="固定周期覆盖与服务器渲染设置" width="560px">
-      <el-form label-position="left" label-width="150px" size="small">
+    <el-dialog v-model="settingsDialogOpen" title="固定周期覆盖与服务器渲染设置" width="min(560px, 94vw)">
+      <el-form
+        :label-position="isMobile ? 'top' : 'left'"
+        :label-width="isMobile ? undefined : '150px'"
+        size="small"
+      >
         <el-form-item label="允许客户端同步">
           <el-switch v-model="settingsForm.sync_enabled" />
         </el-form-item>
@@ -1382,10 +1619,93 @@ onBeforeUnmount(() => {
 }
 
 .wm-body {
+  position: relative;
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
   overflow: hidden;
+}
+
+.wm-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.wm-mobile-top {
+  display: none;
+}
+
+.wm-map-controls {
+  position: absolute;
+  right: var(--pch-space-3);
+  bottom: var(--pch-space-3);
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: var(--pch-space-2);
+}
+
+.wm-fab-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--pch-radius-md);
+  border: 1px solid var(--pch-hairline-light);
+  background-color: color-mix(in srgb, var(--pch-bg-panel) 90%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--pch-shadow-panel);
+  overflow: hidden;
+}
+
+.wm-fab-group--mobile-only {
+  display: none;
+}
+
+.wm-fab {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: none;
+  border-bottom: 1px solid var(--pch-hairline);
+  background-color: transparent;
+  color: var(--pch-text-strong);
+  font-size: 18px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color var(--pch-dur-fast) var(--pch-ease),
+    color var(--pch-dur-fast) var(--pch-ease);
+}
+
+.wm-fab:last-child {
+  border-bottom: none;
+}
+
+.wm-fab:hover {
+  background-color: var(--pch-bg-raised);
+}
+
+.wm-fab:active {
+  background-color: var(--pch-accent-low);
+}
+
+.wm-fab.is-active {
+  background-color: var(--pch-accent-low);
+  color: var(--pch-accent);
+}
+
+.wm-mobile-tools-backdrop,
+.wm-mobile-tools-menu,
+.wm-mobile-sheet-trigger,
+.wm-sheet-backdrop,
+.wm-sidebar__sheet-bar {
+  display: none;
 }
 
 .wm-sidebar {
@@ -1718,14 +2038,230 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 820px) {
-  .wm-body {
-    flex-direction: column;
+  .wm-topbar {
+    display: none;
   }
+
+  .wm-preview-bar {
+    flex-wrap: wrap;
+    padding: 6px var(--pch-space-2);
+    font-size: var(--pch-text-2xs);
+  }
+
+  .wm-mobile-top {
+    position: absolute;
+    top: var(--pch-space-2);
+    left: var(--pch-space-2);
+    right: 58px;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+  }
+
+  .wm-dim-tabs--floating {
+    pointer-events: auto;
+    background-color: color-mix(in srgb, var(--pch-bg-panel) 88%, transparent);
+    backdrop-filter: blur(8px);
+    box-shadow: var(--pch-shadow-panel);
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .wm-dim-tabs--floating .wm-dim-btn {
+    padding: 5px 10px;
+    white-space: nowrap;
+    background-color: transparent;
+  }
+
+  .wm-dim-tabs--floating .wm-dim-btn.is-active {
+    background-color: var(--pch-accent-low);
+  }
+
+  .wm-render-progress-pill--floating {
+    pointer-events: auto;
+    padding: 3px 8px;
+    backdrop-filter: blur(6px);
+  }
+
+  .wm-map-controls {
+    right: var(--pch-space-2);
+    bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+  }
+
+  .wm-fab-group--mobile-only {
+    display: flex;
+  }
+
+  .wm-fab {
+    width: 40px;
+    height: 40px;
+  }
+
+  .wm-mobile-tools-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 24;
+  }
+
+  .wm-mobile-tools-menu {
+    display: flex;
+    flex-direction: column;
+    gap: var(--pch-space-2);
+    position: absolute;
+    right: 56px;
+    bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+    width: min(244px, calc(100vw - 72px));
+    padding: var(--pch-space-2) var(--pch-space-3);
+    border-radius: var(--pch-radius-md);
+    border: 1px solid var(--pch-hairline-light);
+    background-color: color-mix(in srgb, var(--pch-bg-panel) 95%, transparent);
+    backdrop-filter: blur(10px);
+    box-shadow: var(--pch-shadow-panel);
+  }
+
+  .wm-mobile-tools__meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: var(--pch-text-2xs);
+    color: var(--pch-text-muted);
+  }
+
+  .wm-mobile-tools__meta strong {
+    color: var(--pch-text-strong);
+  }
+
+  .wm-mobile-tools__sub {
+    font-size: var(--pch-text-2xs);
+    color: var(--pch-text-muted);
+    padding-bottom: var(--pch-space-1);
+    border-bottom: 1px solid var(--pch-hairline);
+  }
+
+  .wm-mobile-tools__list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .wm-mobile-tool-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid var(--pch-hairline);
+    border-radius: var(--pch-radius-sm);
+    background-color: var(--pch-bg-raised);
+    color: var(--pch-text-strong);
+    font-size: var(--pch-text-xs);
+    text-align: left;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .wm-mobile-tool-item:disabled {
+    opacity: 0.6;
+  }
+
+  .wm-mobile-tool-item--accent {
+    border-color: var(--pch-accent);
+    background-color: var(--pch-accent-low);
+    color: var(--pch-accent);
+    font-weight: 600;
+  }
+
+  .wm-mobile-tool-item__state {
+    font-size: var(--pch-text-2xs);
+    color: var(--pch-text-muted);
+  }
+
+  .wm-mobile-sheet-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    position: absolute;
+    right: var(--pch-space-2);
+    bottom: calc(var(--pch-space-2) + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--pch-hairline-light);
+    background-color: color-mix(in srgb, var(--pch-bg-panel) 92%, transparent);
+    backdrop-filter: blur(8px);
+    color: var(--pch-text-strong);
+    font-size: var(--pch-text-xs);
+    font-weight: 600;
+    box-shadow: var(--pch-shadow-panel);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .wm-mobile-sheet-trigger__sep {
+    color: var(--pch-text-muted);
+  }
+
+  .wm-sheet-backdrop {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: 35;
+    background-color: color-mix(in srgb, var(--pch-bg) 45%, transparent);
+    backdrop-filter: blur(2px);
+  }
+
   .wm-sidebar {
-    flex: 0 0 42%;
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    flex: none;
+    width: 100%;
     max-width: none;
+    height: min(64%, 480px);
     border-left: none;
-    border-top: 1px solid var(--pch-hairline);
+    border-top: 1px solid var(--pch-hairline-light);
+    border-radius: var(--pch-radius-lg) var(--pch-radius-lg) 0 0;
+    box-shadow: var(--pch-shadow-panel);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .wm-sidebar__sheet-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    min-height: 30px;
+    padding: 8px var(--pch-space-3) 6px;
+    flex: 0 0 auto;
+  }
+
+  .wm-sidebar__grabber {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background-color: var(--pch-hairline-light);
+  }
+
+  .wm-sidebar__close {
+    position: absolute;
+    right: var(--pch-space-3);
+    top: 50%;
+    transform: translateY(-50%);
+    border: none;
+    background: none;
+    color: var(--pch-text-muted);
+    font-size: var(--pch-text-xs);
+    padding: 2px 6px;
+    cursor: pointer;
   }
 }
 </style>
