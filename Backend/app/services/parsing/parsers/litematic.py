@@ -1,36 +1,31 @@
-""".litematic 解析器（基于 litemapy）。
+""".litematic 材料预览。nbtlib 读取 NBT，litemapy 解析方块状态和实体。
 
-litemapy（仓库 https://github.com/SmylerMC/litemapy ，自带 nbtlib，无需 amulet-nbt）
-负责 gzip+NBT 与 bit-packed BlockStates 解码；本类只做「计数 + 分组」。
-
-- 方块：逐体素 ``region[x, y, z].id``（纯 ``namespace:path``，properties 不含其中，满足 R-6）。
-- 容器：仅读 vanilla ``Items`` 键（箱子/木桶/漏斗/潜影盒 ... 的 ``{id, Count, Slot}``）。
-  Create 自有存储（``create:item_vault`` 等）不走 ``Items``，其内容暂不可提取
-  （见 ``Docs/architecture/api/parsing.md`` §限制）。
+只需要调色板频数，避免 Schematic.from_nbt 创建可编辑的三维 Region 并逐格填充。
+容器仅读 vanilla Items，Create 自有存储的限制见 Docs/architecture/api/parsing.md。
 """
 from __future__ import annotations
 
-import os
-import tempfile
+import gzip
 from collections import Counter
+from io import BytesIO
+from math import prod
 
 import nbtlib
-from litemapy import Schematic
+import numpy as np
+from litemapy import BlockState, Entity, TileEntity
 
 from app.services.parsing.models import MaterialEntry, ParseMeta, ParsedMaterialList
 from app.services.parsing.normalize import SKIP_BLOCKS
 
 from .base import MaterialParser
+from .palette_counts import palette_counts
 
 
 class LitematicParseError(Exception):
-    """.litematic 解析失败（文件损坏 / 非 litematic NBT / litemapy 抛错）。api 层翻译为 422。"""
+    """.litematic 解析失败，由批量接口转换为单文件错误。"""
 
 
-# litemapy Region.from_nbt 用直接下标访问、但 litematic 规范视为「可选」的 region 列表键。
-# 这些键 litemapy 都是「迭代」用法（for x in nbt[key]）——补空 List 无副作用、安全。
-# 【未来新缺失键的处理策略】litemapy 若升级新增下标访问的键，解析会抛 KeyError → 422 +
-# 友好文案（api 层）+ 日志提示键名（api 层），届时把新键加入此元组即可恢复解析。
+# 部分 Create 转出的投影缺少这些列表，按 litemapy 约定补空（issue #8）。
 _OPTIONAL_REGION_LIST_KEYS: tuple[str, ...] = (
     "Entities",
     "TileEntities",
@@ -40,13 +35,7 @@ _OPTIONAL_REGION_LIST_KEYS: tuple[str, ...] = (
 
 
 def _ensure_optional_region_keys(nbt: nbtlib.Compound) -> None:
-    """给每个 region 补全 litemapy 假定存在、规范却可选的列表键（缺则置空列表）。
-
-    ⚠ 就地修改 ``nbt``：偏离 ``~/.claude/rules/common/coding-style.md`` 的
-    NEVER-mutate 规则。**豁免正当性**：``nbt`` 是调用方 ``parse()`` 内从用户字节
-    ``nbtlib.File.load`` 出来的本地对象，函数返回后无任何共享/持久化引用者，且与同文件
-    ``parse()`` 内就地累加 ``Counter`` 同范式。深拷贝重建整棵 nbt 树代价大、易错且无收益。
-    """
+    """只补全本次上传的局部 NBT，避免深拷贝整棵树。"""
     regions = nbt.get("Regions")
     if not isinstance(regions, dict):
         return
@@ -58,46 +47,71 @@ def _ensure_optional_region_keys(nbt: nbtlib.Compound) -> None:
                 region[key] = nbtlib.List[nbtlib.Compound]()
 
 
+def _xyz(tag: nbtlib.Compound) -> tuple[int, int, int]:
+    return int(tag["x"]), int(tag["y"]), int(tag["z"])
+
+
+def _validate_structure(root: nbtlib.Compound) -> None:
+    """保留 litemapy 的元数据与包围盒检查，不按不可信的尺寸分配数组。"""
+    meta, regions = root["Metadata"], root["Regions"]
+    for key in ("Version", "MinecraftDataVersion"):
+        int(root[key])
+    for key in ("TimeCreated", "TimeModified"):
+        int(meta[key])
+    if not {"Name", "Author", "Description"} <= meta.keys():
+        raise ValueError("投影元数据不完整")
+    if meta.get("RegionCount", len(regions)) != len(regions):
+        raise ValueError("投影区域数量不匹配")
+
+    lower = [float("inf")] * 3
+    upper = [float("-inf")] * 3
+    for region in regions.values():
+        bounds = zip(_xyz(region["Position"]), _xyz(region["Size"]))
+        for axis, (pos, size) in enumerate(bounds):
+            if not size:
+                raise ValueError("区域尺寸不能为零")
+            lo, hi = pos + min(0, size + 1), pos + max(0, size - 1)
+            lower[axis] = min(lower[axis], lo)
+            upper[axis] = max(upper[axis], hi)
+    enclosure = tuple(b - a + 1 for a, b in zip(lower, upper)) if regions else (0, 0, 0)
+    if enclosure != _xyz(meta["EnclosingSize"]):
+        raise ValueError("投影包围盒与区域尺寸不匹配")
+
+
 class LitematicParser(MaterialParser):
-    """解析 ``.litematic`` 字节流 → ``ParsedMaterialList``。"""
+    """解析 .litematic 字节流，分组统计材料和容器物品。"""
 
     def parse(self, data: bytes, filename: str) -> ParsedMaterialList:
-        # litemapy.Schematic.load 需要文件路径：写临时文件，用完即删（不持久化、不落库）。
-        tmp_fd, tmp_path = tempfile.mkstemp(suffix=".litematic")
         try:
-            with os.fdopen(tmp_fd, "wb") as tmp:
-                tmp.write(data)
-            try:
-                # 自行 File.load 读出 NBT，补全 litemapy 假定存在的可选列表键（缺则置空），
-                # 再交给 Schematic.from_nbt。Schematic.load 本就是 File.load + from_nbt 两步，
-                # 此处仅在中间插一个兼容 hook（issue #8：Create 蓝图 .nbt 转出的 .litematic
-                # 常缺 PendingBlockTicks/PendingFluidTicks，litemapy 直接下标会 KeyError）。
-                nbt = nbtlib.File.load(tmp_path, True)
-                _ensure_optional_region_keys(nbt)
-                schem = Schematic.from_nbt(nbt)
-            except Exception as exc:  # litemapy/nbtlib 对损坏/非 litematic 抛多种异常
-                raise LitematicParseError(str(exc)) from exc
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+            with gzip.GzipFile(fileobj=BytesIO(data), mode="rb") as stream:
+                root = nbtlib.File.parse(stream)
+            _ensure_optional_region_keys(root)
+            _validate_structure(root)
+            return self._materials(root, filename)
+        except Exception as exc:
+            # nbtlib、litemapy 及计数阶段的结构错误均只影响当前文件。
+            raise LitematicParseError(str(exc)) from exc
 
+    @staticmethod
+    def _materials(root: nbtlib.Compound, filename: str) -> ParsedMaterialList:
         blocks_counter: Counter[str] = Counter()
         container_counter: Counter[str] = Counter()
         total_volume = 0
 
-        for _name, region in schem.regions.items():
-            # 方块（区域尺寸可负，取绝对值）
-            total_volume += abs(region.width) * abs(region.height) * abs(region.length)
-            for x, y, z in region.block_positions():
-                bid = region[x, y, z].id
-                if bid in SKIP_BLOCKS:
-                    continue
-                blocks_counter[bid] += 1
-            # 容器（vanilla Items 键）
-            for te in region.tile_entities:
-                items = te.data.get("Items")
+        for region in root["Regions"].values():
+            shape = tuple(abs(n) for n in _xyz(region["Size"]))
+            total_volume += prod(shape)
+            palette = [BlockState.from_nbt(state).id for state in region["BlockStatePalette"]]
+            words = np.asarray(region["BlockStates"])
+            for index, count in palette_counts(words, shape, len(palette)):
+                bid = palette[index]
+                if bid not in SKIP_BLOCKS:
+                    blocks_counter[bid] += count
+
+            for entity in region["Entities"]:
+                Entity.from_nbt(entity)
+            for tile in region["TileEntities"]:
+                items = TileEntity.from_nbt(tile).data.get("Items")
                 if not items:
                     continue
                 for it in items:
@@ -121,9 +135,9 @@ class LitematicParser(MaterialParser):
         )
         meta = ParseMeta(
             filename=filename,
-            schematic_name=schem.name or "",
-            author=schem.author or "",
-            region_count=len(schem.regions),
+            schematic_name=str(root["Metadata"]["Name"]),
+            author=str(root["Metadata"]["Author"]),
+            region_count=len(root["Regions"]),
             total_blocks=sum(blocks_counter.values()),
             total_volume=total_volume,
         )

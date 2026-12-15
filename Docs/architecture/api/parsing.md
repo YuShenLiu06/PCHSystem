@@ -73,7 +73,7 @@ flowchart TD
 ```
 
 - `MaterialParser`（`parsers/base.py`）：文件字节 → 分组清单（**不翻译**）。换格式（`.schem` / `.nbt`）新增子类。
-- `LitematicParser`（`parsers/litematic.py`）：基于 `litemapy` 解析 `.litematic`，遍历 region 体素计数 + 读 tile entity `Items`。
+- `LitematicParser`（`parsers/litematic.py`）：通过 `nbtlib` 读取压缩数据，用 `litemapy` 解析方块状态与实体，用 NumPy 分片统计调色板索引。
 - `NbtParser`（`parsers/nbt.py`）：基于 `nbtlib`（litemapy 同款 NBT 库，提升为直接依赖）解析 `.nbt`。NBT 二进制/gzip/tag 解码由 nbtlib 负责，本类只做 palette 查表 + 计数。
 - `ItemTranslator`（`translators/base.py`）：registry id → 中文。换数据源（远端 lang / 手维护映射 / Crowdin）新增子类。
 - **翻译器入口**（2026-07-09 重构）：路由层经 `app.services.translation.get_translator()` 取 `LangJsonTranslator.default()` 单例（共享模块，parsing 与 sheets 共用，消除 sheets→parsing 反向依赖）；`preview.py` 仍 re-export `get_default_translator` 向后兼容。
@@ -82,7 +82,9 @@ flowchart TD
 
 ### 4.1 解析规则
 
-- **`.litematic`**：`region[x, y, z].id` 逐体素计数（公开 API，O(volume)）。容器读 tile entity 的 vanilla `Items` 键（`{id, Count, Slot}`，兼容经典 `Count` 与小写 `count`）。
+- **`.litematic`** 只预览材料，省去创建和逐格遍历可编辑三维区域的开销。按实际区域尺寸校验包围盒与 `BlockStates` 长度，从压缩数组分片计数。每片最多 262,144 个位置，单一区域也能并行。每个后端进程共享最多 4 条计数线程，单片或单核直接在当前工作线程处理。
+  - 按 `BlockState.id` 合并不同属性并排除 `SKIP_BLOCKS`。全零切片按调色板第 0 项计数，这一项也可能是建筑材料。数量相同的材料按原先区域顺序及 `x, y, z` 首次访问顺序排列。
+  - 容器继续读取方块实体的 `Items`，兼容 `Count` 与小写 `count`。
 - **`.nbt`**（Create 蓝图/structure）：遍历 `blocks` 数组，按 `state` 索引 `palette` 取 `Name`（registry id，形如 `minecraft:stone`）。容器读 block entity 的 vanilla `Items` 键。跳过 `SKIP_BLOCKS`。
 
 ---
@@ -108,7 +110,7 @@ flowchart TD
 | **Create 自有存储** | `create:item_vault` 等 Create 仓储方块的内容**不走 vanilla `Items`**（走 Create 全局存储），其内容暂不可提取。普通箱子/木桶/漏斗的 `Items` 正常读取。**该限制对 `.litematic` 与 `.nbt` 均适用。** | 在 parser 内按 tile entity/block entity `id` 分派专用读取器（新增子模块） |
 | **多部分方块计数** | 门/床/双层台阶两面共享 `.id`，被计为多块（如一扇门计 2） | `normalize.py` 的 `MERGE_RULES`（预留，形如 `{"minecraft:.*_door": 2}` ÷2 取整） |
 | **MC 1.20.5+ 物品格式** | 组件化物品格式与经典 `{id, Count}` 不同 | 容器读取层按版本分派（当前覆盖经典格式） |
-| **大文件性能** | 逐体素扫描百万级方块较慢 | 已跑在线程池；必要时切 palette + `numpy.bincount`（私有 `_blocks`，版本脆弱） |
+| **大文件内存** | 上传大小只限制压缩文件。解析时仍需在内存中读取解压后的 NBT | 批内逐文件处理，分片限制临时计数数组的大小 |
 | **翻译未命中** | 三方/冷门方块可能无中文 | 预览返回 `untranslated[]`，`item_name` 回退 registry id；可补 mod lang JSON |
 
 ---
@@ -124,6 +126,7 @@ Backend/app/services/parsing/
 ├── parsers/
 │   ├── base.py               # MaterialParser ABC
 │   ├── litematic.py          # LitematicParser + LitematicParseError（litemapy）
+│   ├── palette_counts.py     # NumPy 分片统计与同数量排序
 │   └── nbt.py                # NbtParser + NbtParseError（nbtlib）
 └── translators/
     ├── base.py               # ItemTranslator ABC
@@ -134,7 +137,7 @@ Backend/app/services/parsing/
 ```
 
 - 路由：`app/api/parsing.py`；schema：`app/schemas/parsing.py`；配置：`app/core/config.py`（`litematic_max_upload_bytes` / `nbt_max_upload_bytes` / `parsing_batch_max_files` / `parsing_batch_total_max_bytes`）。
-- 测试：`tests/test_parsing_unit.py`（parser + translator）、`tests/test_parsing_batch_api.py`（唯一端点 `/parsing/batch`：鉴权 + 错误码 + per-file 隔离 + 护栏 + 单文件 Create 蓝图 + 不泄漏 NBT 键）、`tests/test_sheets_from_items.py`（批量建表）。
+- 测试：`tests/test_parsing_unit.py`（parser + translator）、`tests/test_litematic_bulk.py`（与 litemapy 逐格结果对照及异常数据校验）、`tests/test_parsing_batch_api.py`（唯一端点 `/parsing/batch`：鉴权 + 错误码 + per-file 隔离 + 护栏 + 单文件 Create 蓝图 + 不泄漏 NBT 键）、`tests/test_sheets_from_items.py`（批量建表）。
 - 测试件：`tests/fixtures/create_blueprint_sample.nbt`（Create 蓝图样例，132 非空方块，15 种，container 为空）。
 
 ---
@@ -148,13 +151,15 @@ Backend/app/services/parsing/
 - 响应 `BatchParsedPreview{files: [BatchFilePreview]}`：每文件独立 `{filename, kind, status: "ok"|"error", preview: ParsedMaterialPreview | null, error: string | null}`。
 - **per-file error isolation**：单文件解析失败仅该项 `status="error"` + 玩家可读中文文案（原始异常仅服务端日志），不中断整批（整批仍 200）。
 - **后端不收 multiplier**：倍数是纯 UI 概念，前端聚合时应用（`Frontend/src/utils/batchAggregate.ts::aggregateItems`）——便于随时调倍数无需重新上传。
-- 执行：阶段1（async）逐文件 `read()` + 单文件级校验（扩展名/非空/单文件大小）+ 总字节护栏；阶段2（单个 `asyncio.to_thread`，内部顺序循环）逐文件解析，per-file `try/except` 隔离。所有文件字节同时在内存（≤100MB，MVP 可接受）。
+- 上传时依次检查扩展名、空文件、单文件大小和总大小。通过校验后，`asyncio.to_thread` 将整批工作移出事件循环。批内按上传顺序逐个解析，只有当前 `.litematic` 文件内的分片并行计数。
 
 **前端聚合 → 生成单表**（`Frontend/src/views/parsing/BatchImport.vue`，**唯一解析视图**——原单文件页 `LitematicImport.vue` 已删）：展平各文件 `blocks` + `container_items`，按 `item_id`（registry id）分组求和 `count × 该文件倍数`，`item_name` 优先取已翻译名；**撞名消歧**（不同 item_id 译名相同时追加 ` ({item_id})`，防 from-items 重名 409）；一次 `POST /sheets/from-items` 生成单张项目表（方块与容器物品合并为单一材料清单）。聚合超过 2000 种时禁用生成。每文件材料表用 `el-table :max-height` 固定高度、内部滚动（嵌套滚动条，防大投影撑长整页）；`total_blocks` 显示改用公共 `formatQty`（个/组/盒）。
 
 ---
 
-*最后更新：2026-07-24（合并为单一端点：删除 `/parsing/litematic` + `/parsing/nbt`，`/parsing/batch` 成为唯一解析入口——单文件等价于批量 1 个文件；前端移除 `LitematicImport.vue`，`BatchImport.vue` 为唯一视图，`total_blocks` 显示改用公共 `formatQty`（个/组/盒），每文件材料表加 `max-height` 嵌套滚动）*
+*2026-12-15（大投影按区域分片并行统计材料，接口格式不变）*
+
+*2026-07-24（合并为单一端点：删除 `/parsing/litematic` + `/parsing/nbt`，`/parsing/batch` 成为唯一解析入口——单文件等价于批量 1 个文件；前端移除 `LitematicImport.vue`，`BatchImport.vue` 为唯一视图，`total_blocks` 显示改用公共 `formatQty`（个/组/盒），每文件材料表加 `max-height` 嵌套滚动）*
 
 *2026-07-24（新增 `POST /parsing/batch` 批量解析 issue #16：多文件上传 + per-file 隔离 + 总大小/文件数护栏；后端只解析不收 multiplier，前端 `aggregateItems` 聚合倍数生成单表。DRY 重构两单文件 handler 抽出 `_parse_bytes_to_preview`/`_detect_kind`/`_friendly_parse_error`，行为不变）*
 
