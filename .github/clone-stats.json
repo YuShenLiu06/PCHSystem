@@ -1,7 +1,7 @@
 {
-  "clones": 4966,
-  "uniques": 2132,
-  "updated_at": "2026-12-26",
+  "clones": 5021,
+  "uniques": 2176,
+  "updated_at": "2026-12-27",
   "base_offset": {
     "clones": 962,
     "uniques": 258,
@@ -619,6 +619,10 @@
     "2026-12-24": {
       "clones": 38,
       "uniques": 24
+    },
+    "2026-12-25": {
+      "clones": 55,
+      "uniques": 44
     }
   }
 }
