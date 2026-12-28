@@ -64,15 +64,17 @@ html:root[data-theme='light'] {
   --el-mask-color: rgb(255 255 255 / 78%);
 }
 
-/* ---------- 卡片：wiki 规格（14px 圆角 + hairline 边框 + hover 上浮） ---------- */
 .el-card {
   background-color: var(--pch-bg-panel);
   border: 1px solid var(--pch-hairline);
   border-radius: var(--pch-radius-lg);
-  transition:
-    transform var(--pch-dur-base) var(--pch-ease),
-    box-shadow var(--pch-dur-base) var(--pch-ease),
-    border-color var(--pch-dur-base) var(--pch-ease);
+  --el-card-padding: var(--pch-space-4);
+  transition: border-color var(--pch-dur-fast) var(--pch-ease);
+}
+
+.el-card.is-always-shadow,
+.el-card.is-hover-shadow:is(:hover, :focus) {
+  box-shadow: none;
 }
 
 .el-card__header {
@@ -87,15 +89,16 @@ html:root[data-theme='light'] {
   --el-table-border-color: var(--pch-hairline);
   --el-table-header-bg-color: var(--pch-bg-raised);
   --el-table-header-text-color: var(--pch-text-muted);
-  --el-table-row-hover-bg-color: var(--pch-accent-low);
+  --el-table-row-hover-bg-color: var(--pch-bg-raised);
+  --el-table-current-row-bg-color: var(--pch-accent-low);
   --el-table-bg-color: var(--pch-bg-panel);
   --el-table-tr-bg-color: var(--pch-bg-panel);
 }
 
 .el-table th.el-table__cell {
   font-weight: 500;
-  font-size: var(--pch-text-xs);
-  letter-spacing: 0.02em;
+  font-size: var(--pch-text-sm);
+  letter-spacing: normal;
   text-transform: none;
 }
 
@@ -281,10 +284,40 @@ html:root[data-theme='light'] {
 
 .el-message-box__message {
   white-space: pre-line;
+  text-wrap: pretty;
   overflow-wrap: anywhere;
 }
 
-.el-message-box,
+.el-message-box {
+  --el-messagebox-padding-primary: var(--pch-space-5);
+  --el-messagebox-font-line-height: 1.6;
+  max-width: min(var(--el-messagebox-width), calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+}
+
+.el-message-box:focus-visible {
+  border-radius: var(--pch-radius-lg);
+}
+
+.el-message-box__header {
+  padding-bottom: var(--pch-space-2);
+}
+
+.el-message-box__title {
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.el-message-box__btns {
+  gap: var(--pch-space-2);
+}
+
+.el-message-box__btns .el-button {
+  min-height: 36px;
+  margin-left: 0;
+}
+
 .el-dialog {
   max-width: calc(100vw - 32px);
 }
@@ -314,17 +347,58 @@ html:root[data-theme='light'] {
     overflow-y: auto;
     min-height: 0;
   }
-  .el-dialog__footer .el-button {
+  .el-dialog__footer .el-button,
+  .el-message-box__btns .el-button {
     min-height: 40px;
   }
   .el-message-box {
-    max-height: 92dvh;
-    overflow-y: auto;
+    --el-messagebox-padding-primary: var(--pch-space-4);
   }
   .el-pagination {
     justify-content: center;
   }
   .el-pagination .el-pagination__jump {
     margin-left: 0;
+  }
+}
+
+.el-button--primary:not(.is-link, .is-plain, .is-text, .is-disabled) {
+  --el-button-hover-bg-color: var(--el-color-primary-dark-2);
+  --el-button-hover-border-color: var(--el-color-primary-dark-2);
+}
+
+.el-button--small:not(.is-link, .is-text, .is-circle) {
+  min-height: 28px;
+}
+
+.el-table tr:focus-within > td.el-table__cell {
+  background-color: var(--pch-bg-raised);
+}
+
+.el-dialog {
+  --el-dialog-padding-primary: 24px;
+}
+
+.el-dialog__title,
+.el-message-box__title {
+  font-weight: 600;
+}
+
+.el-message {
+  max-width: calc(100vw - 32px);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .el-card {
+    --el-card-padding: 16px;
+  }
+
+  .el-dialog {
+    --el-dialog-padding-primary: 16px;
+  }
+
+  .el-dropdown-menu__item {
+    min-height: 44px;
   }
 }

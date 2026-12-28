@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   evictTileCache,
   fetchTileBlob,
@@ -33,6 +33,7 @@ import {
 } from '../../utils/worldmapCluster'
 import {
   applyPinchTransform,
+  clampScale,
   createPinchAnchor,
   zoomAroundScreenPoint,
   type PinchAnchor,
@@ -190,6 +191,8 @@ const mapMarkers = computed<MapMarkerItem[]>(() =>
 
 // 当前展开的聚合气泡 ID（点击簇弹出标点列表 + 「放大拆开」按钮）
 const openClusterId = ref<string | null>(null)
+const clusterFirstAction = ref<HTMLButtonElement | null>(null)
+let clusterTrigger: HTMLButtonElement | null = null
 const openCluster = computed<ClusterMarker | null>(() => {
   if (!openClusterId.value) return null
   for (const item of mapMarkers.value) {
@@ -212,8 +215,20 @@ const clusterPopoverStyle = computed(() => {
   return { left: `${left}px`, top: `${top}px` }
 })
 
-function toggleCluster(cluster: ClusterMarker): void {
-  openClusterId.value = openClusterId.value === cluster.id ? null : cluster.id
+function toggleCluster(cluster: ClusterMarker, event: MouseEvent): void {
+  if (openClusterId.value === cluster.id) {
+    closeCluster()
+    return
+  }
+  clusterTrigger = event.currentTarget as HTMLButtonElement
+  openClusterId.value = cluster.id
+  if (event.detail === 0) void nextTick(() => clusterFirstAction.value?.focus())
+}
+
+function closeCluster(): void {
+  openClusterId.value = null
+  if (clusterTrigger?.isConnected) clusterTrigger.focus()
+  else focusMap()
 }
 
 function expandClusterZoom(cluster: ClusterMarker): void {
@@ -944,14 +959,62 @@ function preventSafariGesture(e: Event): void {
 let resizeObserver: ResizeObserver | null = null
 let themeObserver: MutationObserver | null = null
 
-function onKeyDown(e: KeyboardEvent): void {
-  if (e.key === 'Escape' && openClusterId.value) {
-    openClusterId.value = null
+function focusMap(): void {
+  canvasRef.value?.focus()
+}
+
+defineExpose({ focusMap })
+
+function onKeyDown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && (openClusterId.value || hoverState.value?.fromTouch)) {
+    event.preventDefault()
+    if (openClusterId.value) closeCluster()
+    else focusMap()
+    hoverState.value = null
+    scheduleDraw()
+    return
   }
+  if (event.target !== canvasRef.value || event.ctrlKey || event.metaKey || event.altKey) return
+
+  const { camera } = props
+  const adjustment = 48 / camera.pxPerBlock
+  switch (event.key) {
+    case 'ArrowLeft':
+      emit('update:camera', { ...camera, centerX: camera.centerX - adjustment })
+      break
+    case 'ArrowRight':
+      emit('update:camera', { ...camera, centerX: camera.centerX + adjustment })
+      break
+    case 'ArrowUp':
+      emit('update:camera', { ...camera, centerZ: camera.centerZ - adjustment })
+      break
+    case 'ArrowDown':
+      emit('update:camera', { ...camera, centerZ: camera.centerZ + adjustment })
+      break
+    case '+':
+    case '=':
+      emit('update:camera', { ...camera, pxPerBlock: clampScale(camera.pxPerBlock * 1.4) })
+      break
+    case '-':
+      emit('update:camera', { ...camera, pxPerBlock: clampScale(camera.pxPerBlock / 1.4) })
+      break
+    case 'Enter':
+      if (props.pickCoordMode) {
+        emit('pick-coord', { x: Math.floor(camera.centerX), z: Math.floor(camera.centerZ) })
+      } else {
+        updateHoverAtPoint(viewWidth.value / 2, viewHeight.value / 2, true)
+      }
+      event.preventDefault()
+      return
+    default:
+      return
+  }
+  event.preventDefault()
+  hoverState.value = null
+  scheduleDraw()
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', onKeyDown)
   refreshThemeColors()
   if (containerRef.value) {
     const updateSize = () => {
@@ -984,7 +1047,6 @@ onBeforeUnmount(() => {
   pendingTileQueue.clear()
   inflightTiles.clear()
   visibleCoords.clear()
-  window.removeEventListener('keydown', onKeyDown)
   if (rafId) cancelAnimationFrame(rafId)
   if (viewportTimer !== null) window.clearTimeout(viewportTimer)
   containerRef.value?.removeEventListener('gesturestart', preventSafariGesture)
@@ -1066,11 +1128,15 @@ watch(
     class="wm-canvas-wrap"
     :class="{ 'is-picking': pickCoordMode }"
     data-testid="worldmap-canvas-wrap"
+    @keydown="onKeyDown"
   >
     <canvas
       ref="canvasRef"
       class="wm-canvas"
       data-testid="worldmap-canvas"
+      tabindex="0"
+      aria-label="全服地图画布"
+      :aria-description="pickCoordMode ? '方向键移动，回车在中心选点' : '方向键移动，加减键缩放，回车查看中心区块'"
       @pointerdown="onPointerDown"
       @pointermove="onPointerMove"
       @pointerup="onPointerUp"
@@ -1105,7 +1171,8 @@ watch(
           :class="{ 'is-open': openClusterId === item.id }"
           :style="{ left: `${item.sx}px`, top: `${item.sy}px` }"
           data-testid="map-cluster-pin"
-          @click.stop="toggleCluster(item)"
+          :aria-expanded="openClusterId === item.id"
+          @click.stop="toggleCluster(item, $event)"
         >
           <span class="wm-cluster__dots">
             <span
@@ -1116,15 +1183,6 @@ watch(
             />
           </span>
           <strong class="wm-cluster__count">{{ item.waypoints.length }} 个标点</strong>
-          <span v-if="item.counts.public > 0" class="wm-cluster__mini wm-cluster__mini--public">
-            公{{ item.counts.public }}
-          </span>
-          <span v-if="item.counts.personal > 0" class="wm-cluster__mini wm-cluster__mini--personal">
-            私{{ item.counts.personal }}
-          </span>
-          <span v-if="item.counts.shared > 0" class="wm-cluster__mini wm-cluster__mini--shared">
-            享{{ item.counts.shared }}
-          </span>
         </button>
       </template>
     </div>
@@ -1139,10 +1197,11 @@ watch(
       @click.stop
     >
       <div class="wm-cluster-popover__head">
-        <span>聚集标点 ({{ openCluster.waypoints.length }})</span>
+        <span>{{ openCluster.waypoints.length }} 个标点</span>
         <div class="wm-cluster-popover__actions">
           <button
             type="button"
+            ref="clusterFirstAction"
             class="wm-cluster-popover__zoom"
             data-testid="btn-cluster-expand-zoom"
             @click="expandClusterZoom(openCluster)"
@@ -1153,11 +1212,16 @@ watch(
             type="button"
             class="wm-cluster-popover__close"
             aria-label="关闭"
-            @click="openClusterId = null"
+            @click="closeCluster"
           >
             ×
           </button>
         </div>
+      </div>
+      <div class="wm-cluster-popover__counts">
+        <span v-if="openCluster.counts.public">公共 {{ openCluster.counts.public }}</span>
+        <span v-if="openCluster.counts.personal">个人 {{ openCluster.counts.personal }}</span>
+        <span v-if="openCluster.counts.shared">共享 {{ openCluster.counts.shared }}</span>
       </div>
       <div class="wm-cluster-popover__list">
         <button
@@ -1247,7 +1311,7 @@ watch(
         </div>
         <div class="wm-hover-card__fog">放大可查看逐区块精确贡献者</div>
       </template>
-      <div v-else class="wm-hover-card__fog">未探索区块（战争迷雾）</div>
+      <div v-else class="wm-hover-card__fog">未探索区块</div>
     </div>
 
     <!-- 左下角坐标与缩放 LOD 状态条 -->
@@ -1255,7 +1319,7 @@ watch(
       <span class="wm-mono wm-hud-bottom__coords">
         {{
           hoverState
-            ? `X: ${hoverState.bx}  Z: ${hoverState.bz}  |  Chunk (${hoverState.cx}, ${hoverState.cz})`
+            ? `X: ${hoverState.bx}  Z: ${hoverState.bz}  ·  区块（${hoverState.cx}，${hoverState.cz}）`
             : `中心 X: ${Math.round(camera.centerX)}  Z: ${Math.round(camera.centerZ)}`
         }}
       </span>
@@ -1269,8 +1333,8 @@ watch(
     </div>
 
     <!-- 选点模式提示条 -->
-    <div v-if="pickCoordMode" class="wm-pick-banner">
-      点击地图任意位置以在该坐标新建标点（拖拽仍可平移）
+    <div v-if="pickCoordMode" class="wm-pick-banner" role="status">
+      点击地图放置标点
     </div>
   </div>
 </template>
@@ -1301,6 +1365,24 @@ watch(
   touch-action: none;
 }
 
+.wm-canvas:focus-visible, .wm-canvas-wrap button:focus-visible {
+  outline: 2px solid var(--pch-accent);
+  outline-offset: -2px;
+}
+
+.wm-canvas-wrap:has(.wm-canvas:focus-visible)::after {
+  content: '+';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  color: var(--pch-text-strong);
+  background: var(--pch-bg-panel);
+  border-radius: var(--pch-radius-sm);
+  padding: 0 4px;
+  pointer-events: none;
+}
+
 .wm-canvas:active {
   cursor: grabbing;
 }
@@ -1318,8 +1400,8 @@ watch(
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 7px 2px 5px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: var(--pch-radius-sm);
   border: 1px solid var(--pch-hairline-light);
   background-color: var(--pch-bg-panel);
@@ -1328,12 +1410,9 @@ watch(
   line-height: 1.2;
   cursor: pointer;
   box-shadow: var(--pch-shadow-panel);
-  transition: transform var(--pch-dur-fast) var(--pch-ease),
-    border-color var(--pch-dur-fast) var(--pch-ease);
 }
 
 .wm-pin:hover {
-  transform: translate(-50%, -50%) scale(1.06);
   z-index: 20;
 }
 
@@ -1407,8 +1486,8 @@ watch(
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 9px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: var(--pch-radius-md);
   border: 1.5px solid var(--pch-accent);
   background-color: var(--pch-bg-panel);
@@ -1416,15 +1495,12 @@ watch(
   font-size: var(--pch-text-xs);
   line-height: 1.2;
   cursor: pointer;
-  box-shadow: var(--pch-shadow-accent);
   white-space: nowrap;
   z-index: 10;
-  transition: transform var(--pch-dur-fast) var(--pch-ease);
 }
 
 .wm-cluster:hover,
 .wm-cluster.is-open {
-  transform: translate(-50%, -50%) scale(1.06);
   z-index: 25;
 }
 
@@ -1449,30 +1525,17 @@ watch(
   font-weight: 600;
 }
 
-.wm-cluster__mini {
-  font-size: var(--pch-text-2xs);
-  padding: 0 4px;
-  border-radius: 2px;
-  font-weight: 600;
+.wm-cluster-popover__counts {
+  display: flex;
+  gap: 8px;
+  padding: 4px 12px;
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
 }
 
-.wm-cluster__mini--public,
-.wm-tag--public {
-  background-color: var(--pch-accent-low);
-  color: var(--pch-accent);
-}
-
-.wm-cluster__mini--personal,
-.wm-tag--personal {
-  background-color: var(--pch-redstone-soft);
-  color: var(--pch-redstone);
-}
-
-.wm-cluster__mini--shared,
-.wm-tag--shared {
-  background-color: var(--pch-dirt-soft);
-  color: var(--pch-text-strong);
-}
+.wm-tag--public { color: var(--pch-accent); }
+.wm-tag--personal { color: var(--pch-redstone); }
+.wm-tag--shared { color: var(--pch-text-strong); }
 
 .wm-cluster-popover {
   position: absolute;
@@ -1491,7 +1554,7 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: var(--pch-space-2);
-  padding: 6px 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--pch-hairline);
   background-color: var(--pch-bg-raised);
   font-size: var(--pch-text-xs);
@@ -1510,7 +1573,7 @@ watch(
   background-color: var(--pch-accent-low);
   color: var(--pch-accent);
   border-radius: var(--pch-radius-sm);
-  padding: 1px 7px;
+  padding: 4px 8px;
   font-size: var(--pch-text-2xs);
   font-weight: 600;
   cursor: pointer;
@@ -1538,7 +1601,7 @@ watch(
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 7px 10px;
+  padding: 8px 12px;
   border: none;
   border-bottom: 1px solid var(--pch-hairline);
   background-color: transparent;
@@ -1560,14 +1623,14 @@ watch(
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .wm-cluster-popover__row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 
 .wm-cluster-popover__name {
@@ -1588,7 +1651,7 @@ watch(
   z-index: 30;
   pointer-events: none;
   width: 248px;
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: var(--pch-space-2) 12px;
   border-radius: var(--pch-radius-md);
   border: 1px solid var(--pch-hairline-light);
   background-color: var(--pch-bg-panel);
@@ -1639,7 +1702,7 @@ watch(
 
 .wm-hover-card__path {
   margin-top: 2px;
-  padding: 2px 5px;
+  padding: 4px 8px;
   border-radius: var(--pch-radius-sm);
   background-color: var(--pch-bg-raised);
   color: var(--pch-text-muted);
@@ -1657,11 +1720,9 @@ watch(
 .wm-hover-card.is-touch-card {
   pointer-events: auto;
   left: 50%;
-  bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+  bottom: max(48px, calc(48px + env(safe-area-inset-bottom)));
   transform: translateX(-50%);
-  width: min(296px, calc(100% - 24px));
-  background-color: color-mix(in srgb, var(--pch-bg-panel) 94%, transparent);
-  backdrop-filter: blur(8px);
+  width: min(296px, calc(100% - 72px));
 }
 
 .wm-hover-card__close {
@@ -1676,18 +1737,17 @@ watch(
 
 .wm-hud-bottom {
   position: absolute;
-  left: var(--pch-space-3);
-  bottom: var(--pch-space-3);
+  left: 12px;
+  bottom: 12px;
   z-index: 15;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--pch-space-3);
-  padding: 4px 10px;
+  gap: 12px;
+  padding: 4px 8px;
   border-radius: var(--pch-radius-sm);
   border: 1px solid var(--pch-hairline);
-  background-color: color-mix(in srgb, var(--pch-bg-panel) 88%, transparent);
-  backdrop-filter: blur(6px);
+  background-color: var(--pch-bg-panel);
   color: var(--pch-text-muted);
   font-size: var(--pch-text-xs);
   pointer-events: none;
@@ -1699,18 +1759,17 @@ watch(
 
 .wm-pick-banner {
   position: absolute;
-  top: var(--pch-space-3);
+  top: 52px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
-  padding: 6px 14px;
+  padding: 4px 8px;
   border-radius: var(--pch-radius-md);
   border: 1px solid var(--pch-accent);
   background-color: var(--pch-bg-panel);
   color: var(--pch-accent);
   font-size: var(--pch-text-xs);
   font-weight: 500;
-  box-shadow: var(--pch-shadow-accent);
   white-space: nowrap;
   max-width: calc(100% - 24px);
   overflow: hidden;
@@ -1726,10 +1785,10 @@ watch(
   .wm-hud-bottom {
     left: var(--pch-space-2);
     bottom: calc(var(--pch-space-2) + env(safe-area-inset-bottom, 0px));
-    gap: 6px;
-    padding: 3px 8px;
+    gap: 8px;
+    padding: 4px 8px;
     font-size: var(--pch-text-2xs);
-    max-width: calc(100% - 132px);
+    max-width: calc(100% - 72px);
     flex-wrap: nowrap;
   }
 
@@ -1751,10 +1810,13 @@ watch(
     flex: 0 0 auto;
   }
 
-  .wm-pick-banner {
-    top: 52px;
-    padding: 5px 10px;
-    font-size: var(--pch-text-2xs);
+  .wm-pin, .wm-cluster {
+    min-height: 32px;
+  }
+
+  .wm-hover-card__close, .wm-cluster-popover__close {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 </style>

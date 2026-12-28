@@ -24,7 +24,7 @@ http.interceptors.request.use((config) => {
 // #42：access token 1h 过期、refresh token 7d 续签。这些端点的 401 = 凭证错误（不是 access
 // 过期），续签后重试只会再 401（wrong password→refresh→重试→再 401…）死循环，故不参与续签。
 // /auth/refresh 自身列入 → 续签失败时不递归再调 refresh。
-const NO_REFRESH_URLS = new Set(['/auth/login', '/auth/exchange', '/auth/refresh', '/bind/claim'])
+const NO_REFRESH_URLS = new Set(['/auth/login', '/auth/exchange', '/auth/refresh'])
 
 // 并发去重：多个请求同时 401 时共享一次 refresh；in-flight 期间后续 401 await 同一个 promise。
 let refreshPromise: Promise<void> | null = null
@@ -86,7 +86,10 @@ http.interceptors.response.use(
     // 调了需要具体玩家身份的端点。续签无济于事（refresh 后依旧无 claim）、
     // 会话本身也没失效 → 不 refresh、不清场、不跳转，直接抛给页面层 toast。
     const detail = (err.response?.data as { detail?: string } | undefined)?.detail
-    if (err.response?.status === 401 && detail === 'missing active_uuid') {
+    if (err.response?.status === 401 && (
+      detail === 'missing active_uuid' ||
+      (url === '/bind/claim' && detail === 'invalid credentials')
+    )) {
       return Promise.reject(err)
     }
     // 续签触发条件：401 + 有 refresh + 原请求是鉴权请求（有 access → 拦截器加过 Bearer）

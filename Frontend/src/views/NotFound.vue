@@ -1,33 +1,16 @@
 <script setup lang="ts">
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
+import './identity/identity.css'
 
 const route = useRoute()
-const router = useRouter()
 </script>
 
 <template>
-  <div class="pch-notfound">
-    <p class="pch-eyebrow">404</p>
-    <h1>这个地址没有对应页面</h1>
-    <p class="pch-notfound__path">
-      <code>{{ route.fullPath }}</code>
-    </p>
-    <el-button type="primary" plain @click="router.replace('/me')">回到我的身份</el-button>
-  </div>
+  <section class="pch-identity pch-identity--status" aria-labelledby="not-found-title">
+    <header class="pch-identity__head">
+      <h1 id="not-found-title">找不到页面</h1>
+      <p class="pch-identity__lead"><code>{{ route.path }}</code></p>
+    </header>
+    <RouterLink class="pch-identity__link" to="/me" replace>返回首页</RouterLink>
+  </section>
 </template>
-
-<style scoped>
-.pch-notfound {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--pch-space-3);
-  padding: var(--pch-space-7) var(--pch-space-4);
-  text-align: center;
-}
-
-.pch-notfound__path {
-  max-width: 100%;
-  overflow-wrap: anywhere;
-}
-</style>

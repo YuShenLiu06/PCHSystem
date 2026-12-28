@@ -8,9 +8,12 @@ vi.mock('../../../api/construction', () => ({
   getConstructionProgress: vi.fn(),
 }))
 
-// mock usePolling：避免 setInterval 干扰测试，refresh 暴露为 load 本身
+const polling = vi.hoisted(() => ({ run: async () => {} }))
 vi.mock('../../../composables/usePolling', () => ({
-  usePolling: vi.fn((fn: () => Promise<void>) => ({ refresh: fn, stop: () => {} })),
+  usePolling: (load: () => Promise<void>) => {
+    polling.run = load
+    return { refresh: load }
+  },
 }))
 
 // mock auth store：ConstructionProgress 取 viewer account id 算「我的贡献」；测试无账号即可
@@ -33,13 +36,11 @@ const globalStubs = {
   },
   MaterialCompletionChart: { template: '<div data-test="material" />' },
   ContributionPieChart: { template: '<div data-test="pie" />' },
-  ElCard: { template: '<div><slot name="header" /><slot /></div>' },
   ElButton: { template: '<button><slot /></button>' },
-  ElEmpty: { props: ['description'], template: '<div class="stub-empty">{{ description }}</div>' },
 }
 
 beforeEach(() => {
-  vi.clearAllMocks()
+  mocked.mockReset()
 })
 
 afterEach(() => {
@@ -96,6 +97,66 @@ describe('ConstructionProgress', () => {
     const wrapper = mount(ConstructionProgress, { props: { sheetId: 1 }, global: { stubs: globalStubs } })
     await flushPromises()
     expect(wrapper.text()).toContain('暂无施工记录')
+    expect(wrapper.text()).not.toContain('进入施工阶段后')
+  })
+
+  it('首载失败应显示错误和重试，只有成功读取空结果才显示暂无记录', async () => {
+    mocked.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(PROGRESS_EMPTY)
+    const wrapper = mount(ConstructionProgress, { props: { sheetId: 1 }, global: { stubs: globalStubs } })
+    await flushPromises()
+    expect(wrapper.get('[role="status"]').text()).toContain('施工进度加载失败')
+    expect(wrapper.text()).not.toContain('暂无施工记录')
+    expect(wrapper.get('button').text()).toBe('重试')
+
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无施工记录')
+    expect(wrapper.text()).not.toContain('施工进度加载失败')
+    expect(mocked).toHaveBeenCalledTimes(2)
+  })
+
+  it('轮询期间保留图表，失败时提示正在显示上次数据并可重试', async () => {
+    mocked.mockResolvedValueOnce(PROGRESS_WITH_DATA)
+    const wrapper = mount(ConstructionProgress, { props: { sheetId: 1 }, global: { stubs: globalStubs } })
+    await flushPromises()
+    let fail_refresh!: (error: Error) => void
+    mocked.mockReturnValueOnce(new Promise((_resolve, reject) => { fail_refresh = reject }))
+    const refresh = polling.run()
+    await wrapper.vm.$nextTick()
+    expect(wrapper.find('[data-test="trend"]').exists()).toBe(true)
+    expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+    fail_refresh(new Error('offline'))
+    await expect(refresh).rejects.toThrow('offline')
+    await flushPromises()
+    expect(wrapper.find('[data-test="trend"]').exists()).toBe(true)
+    expect(wrapper.get('[role="status"]').text()).toContain('正在显示上次加载的施工数据')
+
+    mocked.mockResolvedValueOnce(PROGRESS_WITH_DATA)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="status"]').exists()).toBe(false)
+    expect(wrapper.get('button').text()).toBe('刷新')
+  })
+
+  it('切换项目时立即发起新读取，忽略晚到的旧项目结果', async () => {
+    mocked.mockResolvedValueOnce(PROGRESS_WITH_DATA)
+    const wrapper = mount(ConstructionProgress, { props: { sheetId: 1 }, global: { stubs: globalStubs } })
+    await flushPromises()
+    let finish_old!: (result: typeof PROGRESS_WITH_DATA) => void
+    mocked.mockReturnValueOnce(new Promise(resolve => { finish_old = resolve }))
+    const old_refresh = polling.run()
+    mocked.mockResolvedValueOnce({ ...PROGRESS_EMPTY, sheet_id: 2 })
+
+    await wrapper.setProps({ sheetId: 2 })
+    expect(wrapper.find('[data-test="trend"]').exists()).toBe(false)
+    await flushPromises()
+    expect(mocked.mock.calls).toEqual([[1], [1], [2]])
+    expect(wrapper.text()).toContain('暂无施工记录')
+    finish_old(PROGRESS_WITH_DATA)
+    await old_refresh
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无施工记录')
+    expect(wrapper.find('[data-test="trend"]').exists()).toBe(false)
   })
 
   it('具名 slot charts 可覆盖默认三图', async () => {

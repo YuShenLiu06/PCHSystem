@@ -28,16 +28,19 @@ defineProps<{ entries: ScoreLedgerEntry[] }>()
   <div v-if="compact">
     <details v-for="row in entries" :key="row.id" class="entry">
       <summary>
-        <span class="pch-note">{{ new Date(row.created_at).toLocaleString() }} · #{{ row.account_id }}</span>
-        <span class="amounts">
+        <span class="entry-meta">
+          <span>{{ REASON_LABEL[row.reason] ?? row.reason }}</span>
+          <span class="pch-note">{{ new Date(row.created_at).toLocaleString() }} · #{{ row.account_id }}</span>
+        </span>
+        <span class="entry-amounts">
           <strong :class="row.delta.startsWith('-') ? 'pch-text-danger' : 'pch-text-accent'">
             {{ row.delta.startsWith('-') ? row.delta : '+' + row.delta }}
           </strong>
           <span>余额 {{ row.balance_after }}</span>
         </span>
       </summary>
-      <p>{{ REASON_LABEL[row.reason] }} · {{ row.sheet_id ? '项目 #' + row.sheet_id : '未关联项目' }}</p>
-      <p v-if="row.note">{{ row.note }}</p>
+      <p class="entry-detail">{{ row.sheet_id ? '项目 #' + row.sheet_id : '未关联项目' }}</p>
+      <p v-if="row.note" class="entry-detail">{{ row.note }}</p>
     </details>
   </div>
   <el-table v-else :data="entries">
@@ -49,13 +52,9 @@ defineProps<{ entries: ScoreLedgerEntry[] }>()
     <el-table-column prop="account_id" label="账号" width="90" class-name="pch-mono-col" />
     <el-table-column label="变动" width="120" align="right" class-name="pch-mono-col">
       <template #default="{ row }">
-        <el-tag
-          :type="row.delta.startsWith('-') ? 'danger' : 'success'"
-          size="small"
-          effect="plain"
-        >
+        <span class="delta" :class="row.delta.startsWith('-') ? 'pch-text-danger' : 'pch-text-accent'">
           {{ row.delta.startsWith('-') ? row.delta : `+${row.delta}` }}
-        </el-tag>
+        </span>
       </template>
     </el-table-column>
     <el-table-column
@@ -80,8 +79,28 @@ defineProps<{ entries: ScoreLedgerEntry[] }>()
 </template>
 
 <style scoped>
-.entry { padding: 12px 0; border-bottom: 1px solid var(--pch-hairline); overflow-wrap: anywhere; }
-summary { cursor: pointer; }
-.amounts { display: flex; justify-content: space-between; gap: 8px; font-variant-numeric: tabular-nums; }
-.entry p { margin-top: 8px; }
+.entry { border-bottom: 1px solid var(--pch-hairline); overflow-wrap: anywhere; }
+.entry summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 12px 4px;
+  cursor: pointer;
+  list-style: none;
+}
+.entry summary::-webkit-details-marker { display: none; }
+.entry summary::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-bottom: 1px solid var(--pch-text-muted);
+  border-right: 1px solid var(--pch-text-muted);
+  transform: rotate(-45deg);
+}
+.entry[open] summary::before { transform: rotate(45deg); }
+.entry-meta, .entry-amounts { display: grid; gap: 4px; }
+.entry-amounts, .delta { font-variant-numeric: tabular-nums; }
+.entry-amounts { text-align: right; }
+.entry-detail { margin: 0 0 8px 20px; }
 </style>

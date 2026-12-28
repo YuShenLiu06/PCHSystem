@@ -295,13 +295,13 @@ flowchart TD
 ```json
 [
   {"recorded_at": "2026-07-28T10:31:00Z", "sheet_id": 42, "sheet_title": "主城北门",
-   "registry_id": "minecraft:stone", "action": "accepted", "reason": "", "net_delta": 28},
+   "registry_id": "minecraft:stone", "item_name": "石头", "action": "accepted", "reason": "", "net_delta": 28},
   {"recorded_at": "2026-07-28T10:31:00Z", "sheet_id": 42, "sheet_title": "主城北门",
-   "registry_id": "minecraft:oak_log", "action": "skipped", "reason": "已达材料上限", "net_delta": 12}
+   "registry_id": "minecraft:oak_log", "item_name": "橡木原木", "action": "skipped", "reason": "已达材料上限", "net_delta": 12}
 ]
 ```
 - `sheet_id` / `sheet_title` nullable：归因失败 / 客户端 mod 全局关闭场景照落（`sheet_title` 时间线展示回退显示「未归因」）。
-- `registry_id` nullable：防御性（outcome 都带）。
+- `item_name` 优先显示中文名，找不到翻译时沿用 `registry_id`。缺少注册名时两者均为 `null`。
 - `action ∈ {accepted, skipped}`；`reason`：`accepted=""`；`skipped` 为中文 reason（如 `已达材料上限` / `方块不在项目材料清单内` / `玩家当前由其他源上报` / `客户端模组上报已被服主关闭` 等，全集见 §3）。
 - `net_delta`：accepted=本次计入；skipped=被拒/尝试量（部分接受场景的 over 部分）。
 

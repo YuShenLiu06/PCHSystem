@@ -39,6 +39,7 @@ from app.models.sheet import Sheet, SheetRow
 from app.models.system import SystemSetting
 from app.models.user import Player
 from app.repositories import web_account_repo
+from app.services.translation import get_translator
 from app.schemas.construction import (
     ActiveSheet,
     ActiveSheetsResult,
@@ -376,12 +377,14 @@ async def get_my_report_events(
             .limit(limit)
         )
     ).all()
+    translator = get_translator()
     return [
         ReportEventItem(
             recorded_at=r.recorded_at,
             sheet_id=r.sheet_id,
             sheet_title=r.sheet_title,
             registry_id=r.registry_id,
+            item_name=translator.translate(r.registry_id) if r.registry_id else None,
             action=r.action,
             reason=r.reason,
             net_delta=r.net_delta,

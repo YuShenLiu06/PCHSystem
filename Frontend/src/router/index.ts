@@ -9,6 +9,10 @@ function isAdmin(): boolean {
 // meta.narrow = 居中窄栏布局（身份类单卡片页）；meta.title = 浏览器标签页标题
 export const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(to, from, saved) {
+    if (saved) return saved
+    if (to.path !== from.path || to.query.panel !== from.query.panel) return { top: 0 }
+  },
   routes: [
     // 公开路由（无需登录即可访问）
     {
@@ -45,8 +49,7 @@ export const router = createRouter({
       component: () => import('../views/identity/ModAuth.vue'),
       meta: { narrow: true, title: '客户端模组授权' },
     },
-    // 需登录路由（身份页统一在 /me：账号信息 + 绑定 UUID 列表 + 绑定新身份入口）
-    { path: '/me', component: () => import('../views/Me.vue'), meta: { title: '我的身份' } },
+    { path: '/me', component: () => import('../views/Me.vue'), meta: { title: '首页' } },
     {
       path: '/sheets',
       component: () => import('../views/sheets/SheetList.vue'),
@@ -101,6 +104,7 @@ router.beforeEach((to) => {
 const TITLE_BASE = 'PCHSystem'
 
 router.afterEach((to) => {
-  const title = to.meta.title as string | undefined
+  const panel = to.path === '/me' ? to.query.panel : undefined
+  const title = panel === 'account' ? '账号与身份' : panel === 'contributions' ? '贡献明细' : to.meta.title
   document.title = title ? `${title} · ${TITLE_BASE}` : TITLE_BASE
 })

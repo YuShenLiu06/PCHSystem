@@ -113,6 +113,7 @@ export interface ReportEventItem {
   sheet_id: number | null
   sheet_title: string | null
   registry_id: string | null
+  item_name?: string | null
   action: 'accepted' | 'skipped'
   reason: string
   net_delta: number | null

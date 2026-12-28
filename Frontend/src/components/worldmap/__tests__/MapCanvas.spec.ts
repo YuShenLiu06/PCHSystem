@@ -70,6 +70,23 @@ describe('MapCanvas multi-touch & mobile gestures', () => {
     return { wrapper, canvas }
   }
 
+  it('用键盘平移、缩放，并在地图中心选点', async () => {
+    const { wrapper } = mountCanvas({ centerX: -0.5, centerZ: 3.5, pxPerBlock: 2 })
+    const canvas = wrapper.get('[data-testid="worldmap-canvas"]')
+    await canvas.trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.emitted('update:camera')?.at(-1)).toEqual([
+      { centerX: 23.5, centerZ: 3.5, pxPerBlock: 2 },
+    ])
+    await canvas.trigger('keydown', { key: '+' })
+    expect(wrapper.emitted('update:camera')?.at(-1)).toEqual([
+      { centerX: -0.5, centerZ: 3.5, pxPerBlock: 2.8 },
+    ])
+    await wrapper.setProps({ pickCoordMode: true })
+    await canvas.trigger('keydown', { key: 'Enter' })
+    expect(wrapper.emitted('pick-coord')).toEqual([[{ x: -1, z: 3 }]])
+    wrapper.unmount()
+  })
+
   it('supports two-finger pinch zoom and seamless 2-to-1 finger handoff', async () => {
     const { wrapper, canvas } = mountCanvas({ centerX: 0, centerZ: 0, pxPerBlock: 2 })
 

@@ -8,32 +8,29 @@ import {
   issueModAuthCode,
   parseModLoopbackPort,
 } from '../api/identity'
-import { resolveDisplayName } from '../utils/identity'
 import { isNoBackendError } from '../utils/http-error'
 import { useAuthStore } from '../stores/auth'
-import BrandLogo from '../components/BrandLogo.vue'
+import { identity_redirect } from './identity/identity-feedback'
+import './identity/identity.css'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const status = ref<'loading' | 'ok' | 'error'>('loading')
 const statusText = ref('正在验证登录凭证…')
 const errorMsg = ref('')
+const redirect = identity_redirect(route.query.redirect)
+const loginPath = redirect ? `/login?redirect=${encodeURIComponent(redirect)}` : '/login'
 
 onMounted(async () => {
-  const token = route.query.token as string | undefined
-  if (!token) {
-    // 无 token（非 !!PCH login 回链：直接访问/书签/手输）→ 转账号密码登录
-    // 保留 redirect 参数（如 bind/confirm?code=XXX 或 /mod-auth?port=... 经路由守卫带来的 redirect）
-    const redirect = route.query.redirect as string | undefined
-    router.replace(redirect ? `/login?redirect=${encodeURIComponent(redirect)}` : '/login')
+  const token = route.query.token
+  if (typeof token !== 'string' || !token) {
+    void router.replace(loginPath)
     return
   }
   try {
     const resp = await exchangeToken(token)
     if (!resp.player) {
-      status.value = 'error'
-      errorMsg.value = '账号数据异常：无绑定玩家，请联系管理员'
+      errorMsg.value = '账号未关联游戏身份，请联系管理员。'
       return
     }
     auth.set(
@@ -43,7 +40,6 @@ onMounted(async () => {
     )
 
     // 决定正常落脚页：优先 redirect，其次临时账号进 /register，否则 /me
-    const redirect = route.query.redirect as string | undefined
     const nextPath = redirect || (resp.account.is_temporary ? '/register' : '/me')
 
     // !!PCH login 顺带自动授权客户端模组：模组拦截聊天链接点击后会附加 mod_port + mod_state。
@@ -53,7 +49,7 @@ onMounted(async () => {
     const rawModId = typeof route.query.mod_id === 'string' ? route.query.mod_id.trim() : ''
     const modId = /^[a-zA-Z0-9._-]{1,64}$/.test(rawModId) ? rawModId : 'voxelmap'
     if (modPort !== null && modState.length >= 4) {
-      statusText.value = '网页已登录，正在自动授权本机客户端模组…'
+      statusText.value = '网页已登录。正在授权本机模组…'
       try {
         const modCode = await issueModAuthCode(modId, 120)
         const returnUrl = new URL(nextPath, window.location.origin)
@@ -67,12 +63,11 @@ onMounted(async () => {
         return
       } catch {
         // 模组自动联签失败不阻塞网页正常登录
-        ElMessage.warning('网页已登录，但客户端模组自动授权失败，可在「我的身份 → 地图模组授权」获取授权码')
+        ElMessage.warning('网页已登录。模组自动授权失败，可在“账号与游戏身份”中获取授权码。')
       }
     }
 
-    ElMessage.success(`欢迎，${resolveDisplayName(resp.account, resp.player)}`)
-    router.replace(nextPath)
+    void router.replace(nextPath)
   } catch (e: unknown) {
     // 401 已被 http.ts 拦截器 auth.clear()。此处只负责导航 + 提示。
     // 网络错误（后端宕机 / 反代 5xx）：http.ts 已弹「后端超时或未部署」，此处借
@@ -81,36 +76,18 @@ onMounted(async () => {
     if (!isNoBackendError(e)) {
       ElMessage.warning('登录失败，请重新登录或重新获取链接')
     }
-    router.replace('/login')
+    void router.replace(loginPath)
   }
 })
 </script>
 
 <template>
-  <div class="pch-exchange">
-    <BrandLogo :height="40" />
-    <el-result
-      v-if="status === 'error'"
-      icon="error"
-      title="登录失败"
-      :sub-title="errorMsg"
-    />
-    <!-- 兑换中：不用 spinner 图标，一行状态文字足够（页面停留通常 <1s） -->
-    <p v-else class="pch-exchange__status">{{ statusText }}</p>
-  </div>
+  <section class="pch-identity" aria-labelledby="exchange-title">
+    <header class="pch-identity__head">
+      <h1 id="exchange-title">{{ errorMsg ? '登录失败' : '正在登录' }}</h1>
+      <p v-if="errorMsg" class="pch-identity__error" role="alert">{{ errorMsg }}</p>
+      <p v-else class="pch-identity__lead" role="status">{{ statusText }}</p>
+    </header>
+    <RouterLink v-if="errorMsg" class="pch-identity__link" :to="loginPath" replace>返回登录</RouterLink>
+  </section>
 </template>
-
-<style scoped>
-.pch-exchange {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--pch-space-4);
-  padding-top: var(--pch-space-7);
-}
-
-.pch-exchange__status {
-  color: var(--pch-text-muted);
-  font-size: var(--pch-text-sm);
-}
-</style>

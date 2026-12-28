@@ -20,7 +20,7 @@
 
 ## 1. 定位与技术栈
 
-**定位**：管理员/负责人的 Web 后台，对应「三端架构」中的网页后台端。普通玩家主要在游戏内交互（MCDR），Web 端面向运营管理、项目立项、积分审计、告警处理。
+玩家在网页端查看自己的施工与交付记录、参与项目和查看地图。项目负责人管理材料和施工进度。管理员还可管理上报源和核对积分。
 
 | 维度 | 选型 | 理由 |
 |---|---|---|
@@ -38,6 +38,7 @@
 ```mermaid
 flowchart LR
     subgraph 前端模块
+        HOME[玩家首页]
         AUTH[身份管理]
         USER[玩家·账号管理]
         PROJ[项目管理]
@@ -47,6 +48,8 @@ flowchart LR
         ALERT[告警中心]
         SYS[系统设置]
     end
+    HOME -->|/me,/me/contributions| U
+    HOME -->|/sheets,/v1/construction/me/*| P
     AUTH -->|/auth/*,/web-accounts/*,/bind/*| U[user-service]
     USER -->|/players,/web-accounts| U
     PROJ -->|/sheets/*,/sheets/{id}/managers| P[project-service]
@@ -59,9 +62,10 @@ flowchart LR
 
 | 模块 | 关键页面 | 对接服务 |
 |---|---|---|
-| 身份管理 | `Login.vue`（密码登录）/ `Register.vue`（临时→永久）/ `BindConfirm.vue`（game_init 短码确认）/ `ClaimBind.vue`（web_init 挂接）/ `Me.vue`（账号 + 绑定 UUID 列表 + 昵称）/ `AuthExchange.vue`（token 兑换 + 临时/永久分流） | user-service |
+| 玩家首页 | `Me.vue` 显示游戏身份、当前施工、置顶或新项目、年度贡献日历和最近活动。账号设置与贡献明细按需打开。 | user-service、project-service |
+| 身份管理 | `Login.vue`（密码登录）/ `Register.vue`（临时→永久）/ `BindConfirm.vue`（game_init 短码确认）/ `ClaimBind.vue`（web_init 挂接）/ `Home/AccountPanel.vue`（账号、游戏身份和昵称）/ `AuthExchange.vue`（token 兑换 + 临时/永久分流） | user-service |
 | 玩家·账号 | 玩家列表、改名过户、白名单状态、Web 账号 | user-service |
-| 项目管理 | 项目列表、立项（上传 `.litematic`）、材料清单、CSV 导出、状态流转、协管员管理面板（`SheetEditor` 内联，owner 增/撤销 + 全员可见列表） | project-service |
+| 项目管理 | 项目列表、立项（上传 `.litematic`）、材料清单、CSV 导出、状态流转、协管员管理（项目管理中授权或撤销，其他玩家可查看列表） | project-service |
 | 提交·积分·榜单 | 积分管理 `ScoringAdmin.vue` 支持按玩家和时间筛选流水。选择玩家后，`ScoringBalances.vue` 按账号加载明细。管理员先[核对扣分](images/score-confirmation.png)或加分信息，再提交调整。 | scoring-service |
 | 称号管理 | 称号梯度配置、玩家已解锁称号、前缀预览 | title-service |
 | Wiki 同步 | 同步日志、失败重试 | wiki-service |
@@ -70,6 +74,20 @@ flowchart LR
 | 全服地图 | [公开标点前核对受众和坐标](images/waypoint-publication.png)。共享标点供全服发现和订阅，公共标点全服可见。管理员按当前维度渲染。历史清理使用已保存的全服规则，草稿有变更时须先保存或放弃。 | worldmap |
 
 ## 3. 关键交互流程
+
+从根路径或密码登录进入 `/me`。登录前已有站内目标页时，登录后返回该页。顶栏昵称打开用户菜单，手机导航在左侧抽屉中。
+
+| 玩家目标 | 入口与行为 |
+| --- | --- |
+| 继续施工 | 首页显示当前项目，点「进入项目」查看施工进度。退出施工需要确认。前端在提交前重新读取当前项目，发现项目已切换时中止。 |
+| 看个人贡献 | 首页按北京时间展示过去 365 天的活跃记录。点击格子筛选当天，重复点击、按 Esc 或点“返回最近活动”取消。方向键可逐日和逐周移动，窄屏可横滑。详见[贡献接口](api/home.md)。 |
+| 看活动 | 读取最近 8 条按日期、项目、类型去重的活动，再把同日同项目的动作合并为一行。默认展示 4 行，手机 3 行。未明确记录日期的材料不计入绿墙。 |
+| 核对明细 | `/me?panel=contributions` 提供最近施工、材料交付、上报历史。打开明细才加载最近 50 条施工上报。材料链接用 `/sheets/:id?tab=materials` 直达清单，返回保留明细页签。 |
+| 找项目 | 取 `/sheets?status=active` 中按创建时间倒序的前四项，宽度不超过 720 像素时默认两项。可搜索、排序并[置顶至多四项](api/home-pins.md)，按账号保存，清空后恢复新项目。点「全部项目」可搜索名称或查归档。材料支持名称、注册名和未完成筛选，施工图表按需加载。 |
+| 看项目进度 | 首页通过 [批量进度接口](api/home.md) 读取可见项目。收集中按顶层材料交付量，施工中按注册名对应的方块净放置量。无目标时不显示百分比。 |
+| 管理身份 | `/me?panel=account` 可修改昵称、绑定身份、展开复制 UUID、获取地图模组授权码和配置施工上报源。未绑定玩家的账号可浏览项目，不显示认领与加入施工操作。 |
+
+首页和账号设置在浏览器中按游戏名请求 [MCHeads 的公开皮肤](https://mc-heads.net/)。仅使用 3 至 16 位英文字母、数字或下划线组成的名称，请求不携带站点来源页路径、本站令牌或离线 UUID。公开皮肤可能与离线服外观不同。名称不适用或图片加载失败时显示默认图标，保留身份文字。
 
 ### 3.1 立项（上传 .litematic）
 
@@ -107,7 +125,7 @@ sequenceDiagram
     P->>W: 访问 /bind/confirm，输入短码
     W->>API: POST /bind/confirm {short_code} (JWT)
     API-->>W: 绑定成功（player 挂接到当前 account）
-    W-->>P: 成功提示，跳转 /me
+    W-->>P: 成功提示，跳转 /me?panel=account
     Note over P,API: web_init 方向（Web 发起）
     W->>API: POST /bind/issue (JWT)
     API-->>W: short_code (6位短码)
@@ -141,7 +159,7 @@ sequenceDiagram
 - **viewer_uuids**：后端按当前查看者的 account 解析返回，= 同 account 所有 UUID（`auth store 绑定 UUIDs + 当前 UUID`）
 - **account 级**：manager 与 owner 锚定 `web_account_id`，同账号任一 UUID 继承权限（R-5 一致）
 
-**协管员管理面板**（`SheetEditor` 内联）：
+**协管员管理**（`SheetEditor` 的「项目管理」或「协管员」入口）
 - 项目所有者和全局管理员可以添加或撤销协管员。协管员可以退出自己的协管身份。其他玩家只能查看列表。
 - [手机材料清单](images/sheet-collection.png)直接展示缺口。删除、打回或解除已有交付的认领前先说明影响。确认期间操作对象变化时，用户需重新核对。
 - **授予流程**：玩家名联想（el-autocomplete 远程搜索）→ 选中后存 uuid → `POST /sheets/{id}/managers {player_uuid}`
@@ -154,35 +172,10 @@ sequenceDiagram
 
 ## 4. 鉴权与路由守卫
 
-```js
-// router/index.ts
-router.beforeEach((to) => {
-  const auth = useAuthStore()
-  if (!to.meta.public && !auth.isAuthenticated) return '/auth'
-})
-```
-```js
-// axios 拦截器（utils/http.ts）
-instance.interceptors.request.use(cfg => {
-  if (auth.accessToken) cfg.headers.Authorization = `Bearer ${auth.accessToken}`
-  return cfg
-})
-instance.interceptors.response.use(r => r, err => {
-  if (err.response?.status === 401) {
-    auth.clear()
-    router.push('/auth')
-  }
-  return Promise.reject(err)
-})
-```
-
-**鉴权机制**：
-- JWT 存 Pinia + localStorage（accessToken/refreshToken + player + account）
-- 路由 `meta.public` 二分：公开路由（`/auth`、`/login`、`/register`）无需登录，其余需登录
-- 401 由 axios 拦截器统一处理（`auth.clear()` + 跳 `/auth`）
-
-**权限架构**（R-9：前端权限仅可见性，后端 RBAC 为准）：
-- **account 级权威源**：`auth.account.role`（未绑玩家回退 `auth.player.role`）
+- 路由守卫见 [router/index.ts](../../Frontend/src/router/index.ts)。公开入口为 `/auth` 和 `/login`。注册永久账号需要临时会话。未登录访问受保护页面时保留站内目标路径。
+- Pinia 与 localStorage 保存令牌及当前玩家和账号。退出或切换身份时清空含查看者信息的项目详情缓存。
+- [HTTP 拦截器](../../Frontend/src/utils/http.ts) 为受保护请求附上访问令牌，过期时尝试续签并重放一次。缺少活跃游戏身份或绑定已有账号时目标密码错误，由当前页面反馈，保留有效会话。
+- 管理入口按 `auth.account.role` 展示。实际权限由后端 RBAC 判定。
 - **三层 RBAC 详解**：见 §3.3 协管员管理
 
 ## 5. 构建与部署
@@ -205,10 +198,4 @@ instance.interceptors.response.use(r => r, err => {
 | Token 存储 | localStorage 易 XSS | 配合 CSP + 输入转义缓解；后续若改 HttpOnly cookie 需重做鉴权链路（RS-4） |
 | 参数误改 | 系统设置改坏积分参数 | 改前确认 + 审计日志 + 灰度 |
 
-> **已落地**：玩家自助页（`Me.vue`：账号 + 绑定 UUID 列表 + 昵称编辑 + 绑定新身份）
->
-> **待办**：`Identities.vue`（账号下多 UUID 列表 + active_uuid 切换 UI）尚未实现
-
----
-
-**最后更新：2026-07-21（v0.7.0：身份管理模块 + 协管员管理面板 + account 级三层 RBAC）**
+账号设置已支持查看多个游戏身份和绑定新身份。当前游戏身份由后端会话的 `active_uuid` 确定，网页尚未提供主动切换功能。

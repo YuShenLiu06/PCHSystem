@@ -1,7 +1,9 @@
 import uuid
+from datetime import date
+from typing import Annotated
 
 import jwt as pyjwt
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,7 +15,7 @@ from app.api.deps import require_service_token
 from app.core.web_probe import probe_web
 from app.models.user import Player, WebAccount
 from app.repositories.auth_token_repo import exchange as exchange_token, issue
-from app.repositories import mod_auth_code_repo, web_account_repo
+from app.repositories import home_repo, mod_auth_code_repo, web_account_repo
 from app.repositories.player_repo import get_or_create, get_last_sheet
 from app.schemas.auth import (
     AccountBrief,
@@ -28,6 +30,14 @@ from app.schemas.auth import (
     TokenExchangeResponse,
     TokenIssueRequest,
     TokenIssueResponse,
+)
+from app.schemas.home import (
+    ContributionActivity,
+    DailyContribution,
+    MaterialContribution,
+    MyContributionsResponse,
+    ProjectProgress,
+    ProjectProgressSheetId,
 )
 from app.services.auth_service import check_whitelist, mod_exchange_by_ip, rate_limiter
 
@@ -298,6 +308,60 @@ async def get_me(
         ],
         active_uuid=active_uuid,
     )
+
+
+@top_router.get(
+    "/me/contributions",
+    response_model=MyContributionsResponse,
+    summary="我的施工与材料贡献",
+    responses={401: {"description": "需要有效的 Web 账号访问令牌"}},
+)
+async def get_my_contributions(
+    account: WebAccount = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+    days: Annotated[int, Query(ge=1, le=365)] = home_repo.DAILY_DAYS,
+    day: Annotated[date | None, Query(description="仅返回该北京时间日期的动态")] = None,
+) -> MyContributionsResponse:
+    daily, activity = await home_repo.get_contribution_timeline(session, account.id, days, day)
+    materials = await home_repo.get_recent_materials(session, account.id)
+    return MyContributionsResponse(
+        daily=[
+            DailyContribution(day=entry_day, net_blocks=net, activity_count=count)
+            for entry_day, net, count in daily
+        ],
+        materials=[
+            MaterialContribution(
+                sheet_id=sheet_id,
+                sheet_title=title,
+                item_name=item_name,
+                quantity=quantity,
+                row_updated_at=updated_at,
+            )
+            for sheet_id, title, item_name, quantity, updated_at in materials
+        ],
+        activity=[
+            ContributionActivity(day=entry_day, kind=kind, sheet_id=sheet_id, sheet_title=title)
+            for entry_day, kind, sheet_id, title in activity
+        ],
+    )
+
+
+@top_router.get(
+    "/me/project-progress",
+    response_model=list[ProjectProgress],
+    summary="批量读取首页项目进度",
+    responses={401: {"description": "需要有效的 Web 账号访问令牌"}},
+)
+async def get_my_project_progress(
+    sheet_ids: Annotated[list[ProjectProgressSheetId], Query(min_length=1, max_length=4)],
+    _account: WebAccount = Depends(get_current_account),
+    session: AsyncSession = Depends(get_session),
+) -> list[ProjectProgress]:
+    rows = await home_repo.get_project_progress(session, sheet_ids)
+    return [
+        ProjectProgress(sheet_id=sheet_id, status=phase, completed=completed, required=required)
+        for sheet_id, phase, completed, required in rows
+    ]
 
 
 @top_router.get("/me/last_sheet", response_model=LastSheetResponse, summary="我最近访问的表")

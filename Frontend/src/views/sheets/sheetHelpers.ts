@@ -141,6 +141,32 @@ export function isFrozenByParent(row: RowDetail, rows: RowDetail[]): boolean {
 }
 
 /**
+ * 搜索命中子物品时保留父行；命中父行时保留其符合状态筛选的子行。
+ * 父行已备齐时，子行已锁定，不列入可继续备料的未完成项。
+ */
+export function filterMaterialRows(rows: TreeNode[], query: string, onlyUnfinished: boolean): TreeNode[] {
+  const term = query.trim().toLowerCase()
+  if (!term && !onlyUnfinished) return rows
+
+  const matches = (row: RowDetail) =>
+    !term || row.item_name.toLowerCase().includes(term) || row.registry_id?.toLowerCase().includes(term)
+
+  return rows.flatMap(parent => {
+    const parent_matches = matches(parent)
+    const parent_done = parent.status === 'done'
+    const children = parent.children.filter(child =>
+      (!onlyUnfinished || (!parent_done && child.status !== 'done')) && (parent_matches || matches(child)),
+    )
+    const parent_visible = parent_matches && (!onlyUnfinished || !parent_done)
+    return parent_visible || children.length ? [{ ...parent, children }] : []
+  })
+}
+
+export function materialShortfall(row: RowDetail): number {
+  return Math.max(row.need_qty - row.delivered_qty, 0)
+}
+
+/**
  * 行状态 tag 配色
  */
 export function statusTagType(status: RowStatus): 'info' | 'primary' | 'success' {

@@ -27,20 +27,25 @@ const total = ref(0)
 const loading = ref(false)
 const loadError = ref('')
 const isFirstLoad = ref(true)
+let balancesRequest = 0
 
 async function load(): Promise<void> {
+  const request = ++balancesRequest
   loading.value = true
   try {
     const data = await fetchBalances({ page: page.value, limit: limit.value })
+    if (request !== balancesRequest) return
     rows.value = data.items
     total.value = data.total
     loadError.value = ''
   } catch (e: unknown) {
+    if (request !== balancesRequest) return
     loadError.value = extractApiError(e) ?? '加载玩家积分失败'
-    notifyErr(e, '加载玩家积分失败')
   } finally {
-    loading.value = false
-    isFirstLoad.value = false
+    if (request === balancesRequest) {
+      loading.value = false
+      isFirstLoad.value = false
+    }
   }
 }
 
@@ -124,27 +129,26 @@ onMounted(load)
   <el-skeleton v-if="isFirstLoad" :rows="6" animated />
 
   <ErrorState
-    v-else-if="loadError && rows.length === 0"
+    v-else-if="loadError"
     :message="loadError"
     @retry="load"
   />
 
   <EmptyState
     v-else-if="rows.length === 0"
-    with-mark
     title="暂无玩家积分"
-    hint="还没有绑定 Web 账号的玩家，先让玩家完成绑定。"
+    hint="玩家绑定 Web 账号后会出现在这里。"
   />
 
   <template v-else>
     <div v-if="compact" v-loading="loading">
       <button v-for="(row, i) in rows" :key="row.account_id" type="button" class="balance"
         @click="openDrilldown(row)">
-        <span>{{ rankOf(i) }}　{{ row.display_name }} · #{{ row.account_id }}</span>
+        <span><span class="pch-note">{{ rankOf(i) }}</span>　{{ row.display_name }} <small class="pch-note">#{{ row.account_id }}</small></span>
         <strong :class="{ 'pch-text-danger': row.balance.startsWith('-') }">{{ row.balance }}</strong>
         <span class="pch-note">{{ row.player_names.join('、') }}</span>
         <span class="link">查看 {{ row.entries_count }} 笔流水</span>
-        <small v-if="row.last_entry_at" class="pch-note">最近变动 {{ new Date(row.last_entry_at).toLocaleString() }}</small>
+        <small v-if="row.last_entry_at" class="balance-date pch-note">最近变动 {{ new Date(row.last_entry_at).toLocaleString() }}</small>
       </button>
     </div>
     <el-table
@@ -163,13 +167,10 @@ onMounted(load)
       </el-table-column>
       <el-table-column label="余额" width="120" align="right" class-name="pch-mono-col">
         <template #default="{ row }">
-          <el-tag v-if="row.balance.startsWith('-')" type="danger" size="small" effect="plain">
-            {{ row.balance }}
-          </el-tag>
-          <template v-else>{{ row.balance }}</template>
+          <span :class="{ 'pch-text-danger': row.balance.startsWith('-') }">{{ row.balance }}</span>
         </template>
       </el-table-column>
-      <el-table-column label="流水笔数" width="132" align="right">
+      <el-table-column label="流水" width="112" align="right">
         <template #default="{ row }">
           <button type="button" class="link" :aria-label="row.display_name + '，查看 ' + row.entries_count + ' 笔流水'"
             @click.stop="openDrilldown(row)">查看 {{ row.entries_count }} 笔</button>
@@ -183,6 +184,7 @@ onMounted(load)
     </el-table>
 
     <div class="pch-balances__footer">
+      <span v-if="compact" class="pch-note footer-count">共 {{ total }} 个账号</span>
       <el-select aria-label="每页玩家数" v-model="limit" class="pch-balances__limit-select" @change="onLimitChange">
         <el-option v-for="n in LIMIT_OPTIONS" :key="n" :value="n" :label="`${n} 条/页`" />
       </el-select>
@@ -198,7 +200,7 @@ onMounted(load)
   </template>
 
   <!-- 行点击下钻：标题 = 显示名 + 余额（负数 danger，同主表）；正文 = 该账号流水 -->
-  <el-drawer v-model="drawerVisible" size="min(940px, 100vw)" class="pch-balances__drawer">
+  <el-drawer v-model="drawerVisible" title="玩家积分流水" size="min(940px, 100vw)" class="pch-balances__drawer">
     <template #header>
       <div v-if="drawerRow" class="pch-balances__drawer-head">
         <span class="pch-balances__drawer-name">{{ drawerRow.display_name }}</span>
@@ -207,7 +209,7 @@ onMounted(load)
           size="small"
           effect="plain"
         >
-          {{ drawerRow.balance }}
+          余额 {{ drawerRow.balance }}
         </el-tag>
       </div>
     </template>
@@ -215,22 +217,23 @@ onMounted(load)
     <el-skeleton v-if="dFirstLoad" :rows="6" animated />
 
     <ErrorState
-      v-else-if="dError && dEntries.length === 0"
+      v-else-if="dError"
       :message="dError"
       @retry="loadDrawer"
     />
 
     <EmptyState
       v-else-if="dEntries.length === 0"
-      with-mark
-      title="暂无玩家流水"
-      hint="该账号还没有任何积分变动记录。"
+      title="该账号暂无积分流水"
     />
 
     <template v-else>
-      <ScoreLedgerTable v-loading="dLoading" :entries="dEntries" />
+      <div v-loading="dLoading" class="drawer-table">
+        <ScoreLedgerTable :entries="dEntries" />
+      </div>
 
       <div class="pch-balances__footer">
+        <span v-if="compact" class="pch-note footer-count">共 {{ dTotal }} 笔</span>
         <el-select
           aria-label="每页流水数" v-model="dLimit"
           class="pch-balances__limit-select"
@@ -262,18 +265,18 @@ onMounted(load)
   align-items: center;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: var(--pch-space-3);
-  margin-top: var(--pch-space-4);
+  gap: 12px;
+  margin-top: 16px;
 }
 
 .pch-balances__limit-select {
-  width: 110px;
+  width: 108px;
 }
 
 .pch-balances__drawer-head {
   display: flex;
   align-items: center;
-  gap: var(--pch-space-3);
+  gap: 12px;
 }
 
 .pch-balances__drawer-name {
@@ -301,6 +304,14 @@ onMounted(load)
   overflow-wrap: anywhere;
 }
 .balance strong, .balance .link { text-align: right; }
-.balance small { grid-column: 1 / -1; }
+.balance-date { grid-column: 1 / -1; }
 .pch-balances__drawer-name { overflow-wrap: anywhere; }
+.link { min-height: 32px; }
+.link:hover { text-decoration: underline; }
+.balance:hover { background: var(--pch-bg-raised); }
+.drawer-table { min-width: 0; overflow: auto; }
+.footer-count { margin-right: auto; }
+@media (max-width: 640px) {
+  .pch-balances__footer .el-pagination { flex-basis: 100%; justify-content: center; }
+}
 </style>

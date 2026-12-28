@@ -72,6 +72,17 @@ describe('http 响应拦截器 · 401 处理（RS-5 + #34 公开页特例）', (
     await expect(http.get('/x')).rejects.toBeTruthy()
   }
 
+  it('绑定时输错目标账号密码可直接重试，不清除临时会话', async () => {
+    mocks.accessToken = 'temporary'
+    mocks.refreshToken = 'valid'
+    const adapter = vi.fn<AxiosAdapter>(config => reject401(config, 'invalid credentials'))
+    http.defaults.adapter = adapter
+    await expect(http.post('/bind/claim')).rejects.toBeTruthy()
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(mocks.clear).not.toHaveBeenCalled()
+    expect(mocks.push).not.toHaveBeenCalled()
+  })
+
   it('受保护页（/me）401 → clear 登录态 + push /auth（RS-5）', async () => {
     mocks.currentRoute.value = { path: '/me', meta: {} }
     await fire401()

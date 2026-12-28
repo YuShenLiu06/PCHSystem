@@ -88,19 +88,19 @@
   --pch-text-xs: 12px;
   --pch-text-sm: 13px;
   --pch-text-base: 14px;
-  --pch-text-md: 17px;
+  --pch-text-md: 18px;
   --pch-text-lg: 20px;
   --pch-text-xl: 24px;
   --pch-text-2xl: 29px;
 
-  /* 间距：wiki 像素网格 26px 的约数族 */
+  --pch-page-gutter: 32px;
   --pch-space-1: 4px;
   --pch-space-2: 8px;
-  --pch-space-3: 13px;
+  --pch-space-3: 12px;
   --pch-space-4: 20px;
-  --pch-space-5: 26px;
-  --pch-space-6: 39px;
-  --pch-space-7: 52px;
+  --pch-space-5: 24px;
+  --pch-space-6: 40px;
+  --pch-space-7: 48px;
 
   --pch-radius-sm: 4px;
   --pch-radius-md: 8px;
@@ -110,6 +110,6 @@
   --pch-dur-fast: 150ms; /* 链接 */
   --pch-dur-base: 180ms; /* 卡片 */
 
-  --pch-header-h: 56px;
-  --pch-content-max: 1440px;
+  --pch-header-h: 60px;
+  --pch-content-max: 1568px;
 }

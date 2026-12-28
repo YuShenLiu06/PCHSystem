@@ -9,12 +9,12 @@ import PageHeader from '../../components/layout/PageHeader.vue'
 import { formatQty } from '../../utils/qty'
 import { detectParseKind } from '../../utils/parseKind'
 import { aggregateItems } from '../../utils/batchAggregate'
+import { extractApiError } from '../../utils/error'
 
 // mode=0 即 lock（锁定/二元备齐），与 SheetEditor 新增行默认一致
 const MODE_LOCK = 0
 // POST /sheets/from-items 的 items max_length=2000：聚合后种类超此禁用生成
 const FROM_ITEMS_MAX = 2000
-const TABLE_MAX_HEIGHT = 240
 
 const router = useRouter()
 
@@ -24,6 +24,8 @@ const selectedFiles = computed(() => uploads.value.flatMap(file => file.raw ? [f
 const needsReparse = ref(false)
 const loading = ref(false)
 const generating = ref(false)
+const parseError = ref('')
+const createError = ref('')
 
 // 解析结果（index 与 multipliers / perFile* / removedFiles 对齐）
 const fileResults = ref<BatchFilePreview[]>([])
@@ -34,14 +36,6 @@ const perFileContainers = ref<PreviewItem[][]>([])
 const removedFiles = ref<Set<number>>(new Set())
 const removedItems = ref<Set<string>>(new Set())
 
-function errorMessage(e: unknown): string {
-  if (typeof e === 'object' && e !== null && 'response' in e) {
-    const resp = (e as { response?: { data?: { detail?: string } } }).response
-    return resp?.data?.detail ?? '请求失败'
-  }
-  return '请求失败'
-}
-
 function updateFiles(files: UploadUserFile[]): void {
   const valid = files.filter(file => file.raw && detectParseKind(file.raw) !== null)
   if (valid.length !== files.length) ElMessage.warning('仅支持 .litematic 和 .nbt 文件')
@@ -50,6 +44,8 @@ function updateFiles(files: UploadUserFile[]): void {
     return
   }
   uploads.value = valid
+  parseError.value = ''
+  createError.value = ''
   needsReparse.value = !!valid.length && (needsReparse.value || loading.value || !!fileResults.value.length)
   fileResults.value = []
 }
@@ -61,6 +57,8 @@ function onParse(): void {
   }
   if (loading.value || generating.value) return
   const files = selectedFiles.value
+  parseError.value = ''
+  createError.value = ''
   loading.value = true
   previewBatch(files)
     .then((data) => {
@@ -76,14 +74,9 @@ function onParse(): void {
       )
       removedFiles.value = new Set()
       removedItems.value = new Set()
-      const okCount = data.files.filter((f) => f.status === 'ok').length
-      const errCount = data.files.length - okCount
-      const parts: string[] = [`成功 ${okCount}`]
-      if (errCount > 0) parts.push(`失败 ${errCount}`)
-      ElMessage.success(`解析完成（${parts.join(' / ')}）`)
     })
     .catch((e: unknown) => {
-      if (files === selectedFiles.value) ElMessage.error(errorMessage(e))
+      if (files === selectedFiles.value) parseError.value = extractApiError(e) ?? '解析失败，请重试。'
     })
     .finally(() => {
       loading.value = false
@@ -120,9 +113,10 @@ const aggregated = computed<PreviewItem[]>(() => {
 
 const aggregatedTotal = computed(() => aggregated.value.reduce((s, r) => s + r.count, 0))
 const overLimit = computed(() => aggregated.value.length > FROM_ITEMS_MAX)
+const unsafeCount = computed(() => aggregated.value.some(item => !Number.isSafeInteger(item.count)))
 const canGenerate = computed(() => {
   if (loading.value || generating.value || needsReparse.value || !title.value.trim()) return false
-  if (aggregated.value.length === 0 || aggregated.value.some(item => !Number.isSafeInteger(item.count))) return false
+  if (aggregated.value.length === 0 || unsafeCount.value) return false
   if (visibleFiles.value.some(({ file, idx }) => file.preview && !multipliers.value[idx])) return false
   if (overLimit.value) return false
   return true
@@ -139,6 +133,7 @@ function removeAggregatedItem(id: string): void {
 // 单次生成单张项目表（无 suffix、无两段 reduce）：方块与容器物品合并为单一材料清单
 function onGenerate(): void {
   if (!canGenerate.value) return
+  createError.value = ''
   generating.value = true
   const items = aggregated.value.map((r, i) => ({
     item_name: r.item_name,
@@ -152,7 +147,7 @@ function onGenerate(): void {
       ElMessage.success(`已生成「${created.title}」`)
       router.push(`/sheets/${created.id}`)
     })
-    .catch((e: unknown) => ElMessage.error(errorMessage(e)))
+    .catch((e: unknown) => { createError.value = extractApiError(e) ?? '创建失败，请重试。' })
     .finally(() => {
       generating.value = false
     })
@@ -160,117 +155,198 @@ function onGenerate(): void {
 </script>
 
 <template>
-  <PageHeader title="从投影或蓝图创建项目" />
-  <div class="import-flow">
-    <el-card v-loading="loading" shadow="never">
-      <div class="inputs">
-        <el-form label-position="top" @submit.prevent>
-          <el-form-item label="项目标题">
-            <el-input v-model="title" maxlength="128" placeholder="例如，北站仓库扩建" />
-          </el-form-item>
-          <el-button :type="fileResults.length ? 'default' : 'primary'"
-            :disabled="!selectedFiles.length || generating" @click="onParse">
-            {{ fileResults.length || needsReparse ? '重新解析' : '解析全部' }}
-          </el-button>
-        </el-form>
-        <el-upload
-          drag multiple :auto-upload="false" :limit="10" :disabled="generating"
-          :on-exceed="() => ElMessage.warning('最多 10 个文件')"
-          accept=".litematic,.nbt" :file-list="uploads" @update:file-list="updateFiles"
-        >
-          <span>选择文件或拖到这里</span>
-          <p class="pch-note">.litematic 或 .nbt，最多 10 个文件</p>
-          <template #file="{ file }">
-            <div class="upload-item">
-              <span>{{ file.name }}</span>
-              <el-button text :aria-label="'移除文件 ' + file.name" :disabled="generating"
-                @click="updateFiles(uploads.filter(item => item.uid !== file.uid))">移除</el-button>
-            </div>
-          </template>
-        </el-upload>
-      </div>
-      <p v-if="needsReparse" role="status">文件已变化，请重新解析</p>
-    </el-card>
+  <PageHeader title="投影解析">
+    <template #meta>
+      <p class="pch-note">提取投影或蓝图的材料清单并创建项目。</p>
+    </template>
+  </PageHeader>
 
-    <el-card v-for="{ file, idx } in visibleFiles" :key="idx" shadow="never">
-      <template #header>
-        <div class="file-header">
-          <h2>{{ file.filename }}</h2>
-          <label v-if="file.preview" :for="'copies-' + idx">建造份数</label>
-          <el-input-number v-if="file.preview" :id="'copies-' + idx" v-model="multipliers[idx]" :value-on-clear="1"
-            :aria-label="file.filename + ' 建造份数'" :min="1" :precision="0" controls-position="right" />
-          <el-button text @click="removeFile(idx)">从本次清单排除</el-button>
-        </div>
-      </template>
-      <p v-if="!file.preview" class="pch-text-danger">{{ file.error || '文件解析失败' }}</p>
-      <template v-else>
-        <p class="pch-note">原投影共 {{ file.preview.meta.total_blocks }} 个方块，以下数量按单份填写</p>
-        <template v-for="group in [
-          { label: '方块', items: perFileBlocks[idx] },
-          { label: '容器物品', items: perFileContainers[idx] },
-        ]" :key="group.label">
-          <div v-if="group.items?.length" class="materials" :style="{ maxHeight: TABLE_MAX_HEIGHT + 'px' }">
-            <div class="line heading"><span>{{ group.label }}</span><span>数量</span></div>
-            <div v-for="row in group.items" :key="row.item_id" class="line">
-              <div>{{ row.item_name }}<small class="pch-registry">{{ row.item_id }}</small></div>
-              <div class="quantity">
-                <el-input-number v-model="row.count" :value-on-clear="0" :min="0" :precision="0" controls-position="right"
-                  :aria-label="file.filename + ' ' + group.label + ' ' + row.item_name + ' 数量'" />
-                <small class="pch-note">{{ formatQty(row.count) }}</small>
-              </div>
-            </div>
+  <div class="import-flow">
+    <section class="import-upload" aria-label="选择投影或蓝图">
+      <el-upload
+        drag multiple :auto-upload="false" :limit="10" :disabled="generating"
+        :on-exceed="() => ElMessage.warning('最多 10 个文件')"
+        accept=".litematic,.nbt" :file-list="uploads" @update:file-list="updateFiles"
+      >
+        <span class="upload-label">选择或拖入文件</span>
+        <p class="pch-note">.litematic 或 .nbt，最多 10 个文件</p>
+        <template #file="{ file }">
+          <div class="upload-item">
+            <span>{{ file.name }}</span>
+            <el-button
+              text :aria-label="'移除文件 ' + file.name" :disabled="generating"
+              @click="updateFiles(uploads.filter(item => item.uid !== file.uid))"
+            >移除</el-button>
           </div>
         </template>
-      </template>
-    </el-card>
-
-    <el-card v-if="fileResults.length" shadow="never">
-      <template #header>
-        <h2>合并材料清单</h2>
-        <p class="pch-note">{{ aggregated.length }} 种，共 {{ aggregatedTotal }} 个（{{ formatQty(aggregatedTotal) }}），已按份数合并相同物品</p>
-      </template>
-      <el-alert v-if="overLimit" type="error" :closable="false"
-        :title="'超过 ' + FROM_ITEMS_MAX + ' 种物品，请减少文件或移除部分材料'" />
-      <p v-if="!aggregated.length" role="status">没有可用材料，可重新解析以恢复已排除的内容</p>
-      <div v-else class="materials" :style="{ maxHeight: TABLE_MAX_HEIGHT + 'px' }">
-        <div class="line heading"><span>物品与注册名</span><span>总数</span><span>操作</span></div>
-        <div v-for="row in aggregated" :key="row.item_id" class="line">
-          <div>{{ row.item_name }}<small class="pch-registry">{{ row.item_id }}</small></div>
-          <div class="quantity">{{ row.count }}<small class="pch-note">{{ formatQty(row.count) }}</small></div>
-          <el-button text type="danger" :aria-label="'移除' + row.item_name" @click="removeAggregatedItem(row.item_id)">移除</el-button>
-        </div>
+      </el-upload>
+      <p v-if="parseError" class="notice pch-text-danger" role="alert">{{ parseError }}</p>
+      <p v-else-if="needsReparse" class="notice pch-note" role="status">文件已变化，请重新解析。</p>
+      <div v-if="selectedFiles.length" class="parse-actions">
+        <el-button
+          :type="fileResults.length ? 'default' : 'primary'" :loading="loading"
+          :disabled="generating" @click="onParse"
+        >
+          {{ fileResults.length || needsReparse ? '重新解析' : '解析文件' }}
+        </el-button>
       </div>
-      <template #footer>
-        <el-button type="primary" :disabled="!canGenerate" :loading="generating" @click="onGenerate">用这份清单创建项目</el-button>
-        <span v-if="!title.trim()" class="pch-note"> 请先填写项目标题</span>
-      </template>
-    </el-card>
+    </section>
+
+    <div v-if="fileResults.length" class="import-results">
+      <section class="import-panel file-results" aria-labelledby="parsed-files">
+        <div class="panel-header">
+          <h2 id="parsed-files">文件明细</h2>
+          <span v-if="visibleFiles.length < fileResults.length" class="pch-note" role="status">
+            已排除 {{ fileResults.length - visibleFiles.length }} 个文件
+          </span>
+        </div>
+        <p v-if="visibleFiles.length === 0" class="pch-note">文件已全部排除。重新解析可恢复。</p>
+        <article v-for="{ file, idx } in visibleFiles" :key="idx" class="file-result">
+          <h3>{{ file.filename }}</h3>
+          <p v-if="!file.preview" class="pch-text-danger">{{ file.error || '文件解析失败' }}</p>
+          <div class="file-actions">
+            <label v-if="file.preview" :for="'copies-' + idx">建造份数</label>
+            <el-input-number
+              v-if="file.preview" :id="'copies-' + idx" v-model="multipliers[idx]" :value-on-clear="1"
+              :aria-label="file.filename + ' 建造份数'" :min="1" :precision="0" controls-position="right"
+              :disabled="generating"
+            />
+            <el-button
+              text :disabled="generating" :aria-label="'从本次清单排除 ' + file.filename" @click="removeFile(idx)"
+            >排除</el-button>
+          </div>
+          <details v-if="file.preview" class="file-details">
+            <summary>查看或修改单份材料</summary>
+            <p class="pch-note">原文件含 {{ file.preview.meta.total_blocks }} 个方块</p>
+            <template v-for="group in [
+              { label: '方块', items: perFileBlocks[idx] },
+              { label: '容器物品', items: perFileContainers[idx] },
+            ]" :key="group.label">
+              <div v-if="group.items?.length" class="materials">
+                <div class="line heading"><span>{{ group.label }}</span><span>数量</span></div>
+                <div v-for="row in group.items" :key="row.item_id" class="line">
+                  <div>{{ row.item_name }}<small class="pch-registry">{{ row.item_id }}</small></div>
+                  <div class="quantity">
+                    <el-input-number
+                      v-model="row.count" :value-on-clear="0" :min="0" :precision="0" controls-position="right"
+                      :aria-label="file.filename + ' ' + group.label + ' ' + row.item_name + ' 数量'" :disabled="generating"
+                    />
+                    <small v-if="row.count >= 64" class="pch-note">{{ formatQty(row.count) }}</small>
+                  </div>
+                </div>
+              </div>
+            </template>
+          </details>
+        </article>
+      </section>
+
+      <section class="import-panel result-panel" aria-labelledby="merged-materials">
+        <div class="panel-header">
+          <h2 id="merged-materials">合并材料清单</h2>
+          <span class="pch-note" role="status">{{ aggregated.length }} 种 · {{ aggregatedTotal }} 个</span>
+        </div>
+        <p v-if="overLimit" class="notice pch-text-danger" role="alert">
+          超过 {{ FROM_ITEMS_MAX }} 种物品，请排除部分文件或材料。
+        </p>
+        <p v-if="unsafeCount" class="notice pch-text-danger" role="alert">
+          材料数量过大，请减少建造份数或调整单份数量。
+        </p>
+        <p v-if="!aggregated.length" class="pch-note">没有可用材料。重新解析可恢复已排除的内容。</p>
+        <div v-else class="materials merged-materials">
+          <div class="line heading"><span>物品</span><span>总数</span><span>操作</span></div>
+          <div v-for="row in aggregated" :key="row.item_id" class="line">
+            <div>{{ row.item_name }}<small class="pch-registry">{{ row.item_id }}</small></div>
+            <div class="quantity">
+              {{ row.count }}<small v-if="row.count >= 64" class="pch-note">{{ formatQty(row.count) }}</small>
+            </div>
+            <el-button
+              text :aria-label="'排除材料 ' + row.item_name" :disabled="generating" @click="removeAggregatedItem(row.item_id)"
+            >排除</el-button>
+          </div>
+        </div>
+        <el-form v-if="aggregated.length" label-position="top" class="create-project" @submit.prevent="onGenerate">
+          <el-form-item label="项目标题" required>
+            <el-input v-model="title" maxlength="128" :disabled="generating" />
+          </el-form-item>
+          <el-button type="primary" native-type="submit" :disabled="!canGenerate" :loading="generating">创建项目</el-button>
+        </el-form>
+        <p v-if="createError" class="notice pch-text-danger" role="alert">{{ createError }}</p>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.import-flow, .inputs { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); }
-.inputs { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); align-items: center; }
-.inputs :deep(.el-upload-dragger) { padding: 28px 12px; }
-.upload-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; overflow-wrap: anywhere; color: var(--pch-text); }
-.upload-item .el-button { min-height: 40px; }
-.file-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.file-header h2 { margin-right: auto; overflow-wrap: anywhere; }
-.materials { overflow: auto; margin-top: 12px; }
-.line { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 8px 4px; border-bottom: 1px solid var(--pch-hairline); overflow-wrap: anywhere; }
-.line:has(> :nth-child(3)) { grid-template-columns: minmax(0, 1fr) auto 56px; }
-.heading { position: sticky; top: 0; z-index: 2; background: var(--pch-bg-raised); color: var(--pch-text-muted); font-size: var(--pch-text-xs); }
+.import-flow, .import-results {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+.import-panel {
+  min-width: 0;
+  background: var(--pch-bg-panel);
+  border: 1px solid var(--pch-hairline);
+  border-radius: var(--pch-radius-md);
+  padding: 16px;
+}
+.panel-header, .file-actions, .upload-item {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.panel-header, .upload-item { justify-content: space-between; }
+.panel-header { margin-bottom: 12px; }
+.panel-header h2, .file-result h3 {
+  margin: 0;
+  color: var(--pch-text-strong);
+  font-size: var(--pch-text-base);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.panel-header h2 { font-size: var(--pch-text-md); }
+.import-upload :deep(.el-upload-dragger) { padding: 20px 12px; background: var(--pch-bg-panel); }
+.parse-actions { display: flex; justify-content: end; margin-top: 8px; }
+.upload-label { color: var(--pch-text-strong); font-weight: 600; }
+.upload-item > span { min-width: 0; overflow-wrap: anywhere; }
+.upload-item .el-button, .file-actions .el-button, .materials .el-button { min-height: 36px; }
+.notice { margin-top: 12px; overflow-wrap: anywhere; }
+.file-result { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--pch-hairline); }
+.file-result:last-child { padding-bottom: 0; }
+.file-details summary { cursor: pointer; min-height: 36px; padding: 8px 0; color: var(--pch-accent); }
+.file-actions .el-button { margin-left: auto; }
+.materials { max-height: 240px; overflow: auto; margin-top: 8px; }
+.merged-materials { max-height: 400px; }
+.line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--pch-hairline);
+  overflow-wrap: anywhere;
+}
+.merged-materials .line { grid-template-columns: minmax(0, 1fr) auto 56px; }
+.heading {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--pch-bg-raised);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+}
 .heading span:not(:first-child), .quantity { text-align: right; font-variant-numeric: tabular-nums; }
 .heading span:nth-child(3) { text-align: center; }
 small { display: block; }
-.el-input-number { width: 120px; }
-@media (max-width: 640px) {
-  .inputs { grid-template-columns: minmax(0, 1fr); }
-  .inputs .el-form { display: contents; }
-  .inputs .el-button { order: 1; }
-  .file-header h2 { width: 100%; }
-  .file-header .el-button { margin-left: auto; }
-  .line { gap: 8px; }
-  .el-input-number { width: 104px; }
+.el-input-number { width: 104px; }
+.create-project { display: flex; align-items: end; gap: 12px; margin-top: 16px; }
+.create-project .el-form-item { flex: 1; min-width: 0; margin: 0; }
+@media (min-width: 1000px) {
+  .import-results { grid-template-columns: minmax(280px, 2fr) minmax(0, 3fr); }
+}
+@media (max-width: 440px) {
+  .import-panel { padding: 12px; }
+  .create-project { display: grid; }
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useAuthStore } from '../../stores/auth'
 import { usePolling } from '../../composables/usePolling'
 import { extractApiError } from '../../utils/error'
@@ -15,44 +15,48 @@ const props = defineProps<{ sheetId: number }>()
 
 const progress = ref<ConstructionProgress | null>(null)
 const loading = ref(false)
-// 最近一次加载失败的后端文案；轮询失败高频，不弹 toast（同 usePolling 哲学），仅空态旁小字提示
-const errorMsg = ref<string | undefined>(undefined)
+const error_message = ref('')
+let request_sequence = 0
 
-async function load(): Promise<void> {
+async function load(background = false): Promise<void> {
+  if (loading.value) return
+  const id = props.sheetId
+  const request = ++request_sequence
+  const is_current = () => request === request_sequence && id === props.sheetId
   loading.value = true
   try {
-    progress.value = await getConstructionProgress(props.sheetId)
-    errorMsg.value = undefined
-  } catch (e: unknown) {
-    // 失败静默兜底：空态 UI 旁附带最近一次错误文案，便于排查
-    errorMsg.value = extractApiError(e)
+    const result = await getConstructionProgress(id)
+    if (!is_current()) return
+    progress.value = result
+    error_message.value = ''
+  } catch (error: unknown) {
+    if (!is_current()) return
+    error_message.value = extractApiError(error) ?? '施工进度加载失败'
+    if (background) throw error
   } finally {
-    loading.value = false
+    if (is_current()) loading.value = false
   }
 }
 
-// 复用 usePolling：后台暂停 + 失败退避 + 卸载清理 + in-flight 重入保护（与 SheetList 一致）
-const { refresh } = usePolling(load, { intervalMs: 5000 })
+watch(() => props.sheetId, () => {
+  progress.value = null
+  error_message.value = ''
+  loading.value = false
+  void load()
+}, { immediate: true })
 
-onMounted(load)
+onBeforeUnmount(() => { request_sequence += 1 })
+usePolling(() => load(true), { intervalMs: 5000, enabled: () => !loading.value })
 
-// 路由复用（sheetId 变）→ 立即拉新；refresh 自带 in-flight guard
-watch(() => props.sheetId, refresh)
-
-// 是否有施工记录：account_totals 非空才算「有」
-// 边界防御（CLAUDE.md 约定）：后端历史曾漏字段（iter-1 无 timeline/material_completion），
-// 字段缺失时退化为「无数据」空态，绝不读 undefined.length 让整页 SheetEditor 渲染崩溃。
 const hasData = computed(
   () => !!progress.value && (progress.value.account_totals?.length ?? 0) > 0,
 )
 
-// {account_id → display_name} 映射，供 TrendLineChart 显示线条名称
-// 双数据源：account_totals（已聚合）+ breakdown（仍待聚合的明细项），覆盖 timeline 出现的所有账号
 const accountNames = computed<Record<number, string>>(() => {
   const map: Record<number, string> = {}
   const p = progress.value
   if (!p) return map
-  for (const t of p.account_totals) {
+  for (const t of p.account_totals ?? []) {
     map[t.account_id] = t.display_name
   }
   for (const b of p.breakdown ?? []) {
@@ -63,9 +67,6 @@ const accountNames = computed<Record<number, string>>(() => {
   return map
 })
 
-// 当前查看者的「我的贡献」（registry_id → 净量）：从 breakdown 按当前 Web 账号 id 聚合
-// （placement_records 锚 account_id，R-5）。材料完成度排序「我贡献优先」消费此映射；
-// 未登录 / 未绑账号 → 空 Map（my_net_qty 全 0，无 tier1）。
 const auth = useAuthStore()
 const myNetByRegistry = computed<Record<string, number>>(() => {
   const aid = auth.account?.id
@@ -84,12 +85,10 @@ const slotTimeline = computed(() => progress.value?.timeline ?? [])
 const slotCompletion = computed(() => progress.value?.material_completion ?? [])
 const slotTotals = computed(() => progress.value?.account_totals ?? [])
 
-// xAxis 左沿 = 施工开始时间（construction_started_at）；早期数据无此字段 → null（ECharts 自动）
 const chartStartTime = computed<string | null | undefined>(
   () => progress.value?.construction_started_at ?? null,
 )
-// xAxis 右沿：archived 时停在归档时间；constructing 时取当前时间，使右沿随当前时间推进。
-// computed 依赖 progress.value（usePolling 每 5s 刷新重赋值），刷新时重新计算 endTime。
+// 归档后的时间轴停在归档时间，施工中随每次刷新向前推进。
 const chartEndTime = computed<string | null | undefined>(() => {
   const p = progress.value
   if (!p) return null
@@ -98,68 +97,101 @@ const chartEndTime = computed<string | null | undefined>(() => {
 </script>
 
 <template>
-  <el-card class="construction" v-loading="loading" shadow="never">
-    <template #header>
-      <div style="display: flex; justify-content: space-between; align-items: center;">
-        <span>施工进度（方块净放置）</span>
-        <el-button size="small" link @click="refresh">刷新</el-button>
-      </div>
-    </template>
-
-    <div v-if="!hasData" class="pch-muted">
-      暂无施工记录，进入施工阶段后将根据上报数据更新
-      <div v-if="errorMsg" class="pch-note pch-text-danger" style="margin-top: var(--pch-space-1);">
-        最近一次加载失败：{{ errorMsg }}
-      </div>
+  <div class="construction">
+    <div v-if="error_message" class="progress-tools" role="status">
+      <p>{{ hasData ? '刷新失败，正在显示上次加载的施工数据' : error_message }}</p>
+      <el-button link type="primary" :disabled="loading" @click="load()">重试</el-button>
+    </div>
+    <p v-else-if="!progress" class="progress-note" role="status">正在读取施工进度</p>
+    <div v-else class="progress-tools">
+      <p v-if="!hasData">暂无施工记录</p>
+      <el-button link :disabled="loading" @click="load()">刷新</el-button>
     </div>
 
-    <template v-else>
-      <!--
-        具名 slot「charts」：默认渲染三图（时序折线 / 材料完成度柱图 / 玩家贡献饼图）。
-        父组件可通过 `<template #charts="{ timeline, completion, totals }">...</template>`
-        完全覆盖图表区自定义。slot prop 三件套跨版本稳定（CLAUDE.md 约定）。
-      -->
-      <slot
-        name="charts"
-        :progress="progress"
-        :timeline="slotTimeline"
-        :completion="slotCompletion"
-        :totals="slotTotals"
-        :account-names="accountNames"
-      >
-        <h4 style="margin: 0 0 8px;">各玩家累计净放置量</h4>
+    <slot
+      v-if="hasData && progress"
+      name="charts"
+      :progress="progress"
+      :timeline="slotTimeline"
+      :completion="slotCompletion"
+      :totals="slotTotals"
+      :account-names="accountNames"
+    >
+      <section class="progress-chart">
+        <h2>各玩家累计净放置量</h2>
         <TrendLineChart
-          v-if="progress && (progress.timeline?.length ?? 0) > 0"
-          :points="progress.timeline"
+          v-if="slotTimeline.length"
+          :points="slotTimeline"
           :account-names="accountNames"
           :start-time="chartStartTime"
           :end-time="chartEndTime"
         />
-        <el-empty v-else description="暂无时序数据（需上报后生成）" />
+        <p v-else class="progress-note">暂无时序数据</p>
+      </section>
 
-        <h4 style="margin: 16px 0 8px;">材料完成度</h4>
+      <section class="progress-chart">
+        <h2>材料完成度</h2>
         <MaterialCompletionChart
-          v-if="progress && (progress.material_completion?.length ?? 0) > 0"
-          :items="progress.material_completion"
+          v-if="slotCompletion.length"
+          :items="slotCompletion"
           :my-net-by-registry="myNetByRegistry"
         />
-        <el-empty v-else description="暂无材料数据，请检查材料清单和上报记录" />
+        <p v-else class="progress-note">暂无材料完成度数据</p>
+      </section>
 
-        <h4 style="margin: 16px 0 8px;">施工贡献与剩余量</h4>
-        <ContributionPieChart
-          v-if="progress"
-          :totals="progress.account_totals"
-          :materials="slotCompletion"
-        />
-      </slot>
-    </template>
-  </el-card>
+      <section class="progress-chart">
+        <h2>施工贡献与剩余量</h2>
+        <ContributionPieChart :totals="slotTotals" :materials="slotCompletion" />
+      </section>
+    </slot>
+  </div>
 </template>
 
 <style scoped>
-.construction { margin-top: 16px; }
+.construction {
+  min-width: 0;
+}
+
+.progress-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.progress-tools .el-button {
+  min-height: 32px;
+  margin-inline-start: auto;
+}
+
+.progress-tools p,
+.progress-note {
+  margin: 0;
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.progress-note {
+  padding: 8px 0;
+}
+
+.progress-chart {
+  padding: 12px 0;
+  border-top: 1px solid var(--pch-hairline);
+}
+
+.progress-chart h2 {
+  margin: 0 0 8px;
+  color: var(--pch-text-strong);
+  font-size: 16px;
+  font-weight: 600;
+}
+
 @media (max-width: 640px) {
-  .construction { --el-card-padding: 8px; }
-  .construction :deep(.el-card__header) { padding: 12px 8px; }
+  .progress-tools .el-button {
+    min-height: 40px;
+  }
 }
 </style>

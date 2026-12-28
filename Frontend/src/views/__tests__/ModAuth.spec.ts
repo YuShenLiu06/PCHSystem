@@ -26,7 +26,10 @@ function mountAuth(query: Record<string, string> = {}) {
     code: 'PCH-ABCD-EFGH', mod_id: 'voxelmap', expires_in: 300,
     expires_at: new Date(Date.now() + 300_000).toISOString(),
   } })
-  return mount(ModAuth, { global: { plugins: [pinia, ElementPlus] } })
+  return mount(ModAuth, {
+    attachTo: document.body,
+    global: { plugins: [pinia, ElementPlus], stubs: { RouterLink: true } },
+  })
 }
 
 function delayResponse() {
@@ -75,11 +78,14 @@ describe('模组授权码', () => {
   it('从自动授权展开手动模式时不签发', async () => {
     const page = mountAuth({ port: '51860', state: 'test1234' })
     expect(page.text()).toContain('确认授权并回到 Minecraft')
-    expect(page.text()).not.toContain('生成授权码')
-    await page.findAll('button').find(b => b.text() === '改用一次性授权码')!.trigger('click')
+    expect(page.get('#mod-manual').isVisible()).toBe(false)
+    const disclosure = page.get('button[aria-controls="mod-manual"]')
+    expect(disclosure.attributes('aria-expanded')).toBe('false')
+    await disclosure.trigger('click')
     await flushPromises()
     expect(page.text()).toContain('旧码将失效')
-    expect(page.text()).toContain('生成授权码')
+    expect(page.get('#mod-manual').isVisible()).toBe(true)
+    expect(page.get('#mod-manual-title').element).toBe(document.activeElement)
     expect(post).not.toHaveBeenCalled()
     page.unmount()
   })

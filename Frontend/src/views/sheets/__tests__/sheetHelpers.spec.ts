@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest'
 import type { RowDetail } from '../../../api/sheets'
 import {
   draftFromRow,
+  filterMaterialRows,
   isFrozenByParent,
   isSubRow,
   MODE_LOCK,
   MODE_PROGRESS,
+  materialShortfall,
   newSubRowDraft,
   phaseLabel,
   phaseTagType,
@@ -16,6 +18,55 @@ import {
 } from '../sheetHelpers'
 
 describe('sheetHelpers', () => {
+  describe('材料筛选', () => {
+    const parent: RowDetail = {
+      id: 1,
+      item_name: '红石火把',
+      registry_id: 'minecraft:redstone_torch',
+      need_qty: 192,
+      mode: MODE_PROGRESS,
+      status: 'claimed',
+      claimant_uuid: null,
+      claimant_name: null,
+      delivered_qty: 64,
+      contributors: [],
+      sort_order: 0,
+      parent_row_id: null,
+      qty_per_unit: null,
+      updated_at: '2026-07-11T00:00:00Z',
+    }
+    const stick: RowDetail = {
+      ...parent, id: 2, item_name: '木棍', registry_id: 'minecraft:stick', parent_row_id: 1, qty_per_unit: 1,
+    }
+    const redstone: RowDetail = {
+      ...stick, id: 3, item_name: '红石粉', registry_id: null, status: 'done', delivered_qty: 192,
+    }
+    const rows = buildTreeRows([parent, stick, redstone])
+
+    it('按注册名匹配子物品，保留父项并隐藏未匹配的兄弟项', () => {
+      const result = filterMaterialRows(rows, '  MINECRAFT:STICK ', false)
+      expect(result.map(row => row.id)).toEqual([1])
+      expect(result[0].children).toEqual([stick])
+      expect(rows[0].children).toEqual([stick, redstone])
+    })
+
+    it('父项名称命中时仍可只显示未完成子物品', () => {
+      expect(filterMaterialRows(rows, '红石火把', true)[0].children).toEqual([stick])
+      expect(filterMaterialRows(rows, '红石粉', true)).toEqual([])
+    })
+
+    it('已备齐父项下的锁定子物品仍可搜索，筛选未完成时排除', () => {
+      const frozen_rows = buildTreeRows([{ ...parent, status: 'done' }, stick])
+      expect(filterMaterialRows(frozen_rows, '木棍', false)[0].children).toEqual([stick])
+      expect(filterMaterialRows(frozen_rows, '木棍', true)).toEqual([])
+    })
+
+    it('缺口为实际剩余量，超额交付时为零', () => {
+      expect(materialShortfall(parent)).toBe(128)
+      expect(materialShortfall({ ...parent, delivered_qty: 256 })).toBe(0)
+    })
+  })
+
   it('进度模式展示交付状态，锁定模式展示认领状态', () => {
     expect(statusLabel('open', MODE_PROGRESS)).toBe('未交付')
     expect(statusLabel('claimed', MODE_PROGRESS)).toBe('部分交付')

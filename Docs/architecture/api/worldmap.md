@@ -54,9 +54,37 @@ Linux 上 `WORLDMAP_CPU_EXCLUDE` 可指定游戏服保留的 CPU，例如 `0-3`�
 
 | 方法与路径 | 鉴权 | 用途 |
 |---|---|---|
+| `GET /v1/map/sync/servers` | `get_map_sync_account` | 只取允许同步的游戏入口，由客户端按当前连接在本地匹配 |
 | `POST /v1/map/sync/chunks` | `get_map_sync_account` | 上报已探索点亮区块 `[{cx, cz, observed_at?}]`；按最新时间覆盖归属并标脏等待固定周期渲染（**不含任何生物雷达字段**） |
 | `GET /v1/map/sync/manifest?dimension_key=&since_rev=0` | `get_map_sync_account` | 增量拉取指定维度的瓦片索引及标点，带 `waypoint_snapshot=true` 时返回该维度当前可见的有效标点。`waypoint_publication` 声明版本发布能力，`waypoint_writes_enabled` 表示当前是否开放模组发布 |
 | `POST /v1/map/waypoints/sync` | `get_map_sync_account` | 旧客户端兼容入口。可新增 ID 和获取增量，已有标点的修改和删除走版本化的标点管理接口 |
+
+清单请求的 `include_tiles` 和 `include_waypoints` 默认为 `true`。设置 `include_tiles=false` 跳过瓦片查询，返回 `changed_tiles: []`。设置 `include_waypoints=false` 跳过标点和订阅查询，返回 `changed_waypoints: []`，即使请求了标点快照也返回 `waypoint_snapshot: false`。两项均可关闭。所有组合都返回该维度的 `head_revision`，维度不存在时为 0。客户端只应更新本次实际同步的数据游标。
+
+#### 2.3.1 游戏入口目录
+
+客户端用登录站点的 Bearer JWT 请求目录，无需请求体或查询参数。不要上传当前游戏地址、玩家位置或坐标。缺少或无效的凭证返回 401，已移出白名单的普通玩家返回 403。服务令牌不能替代 JWT。鉴权后只按键读取一次 `system.settings`，不查询瓦片、标点或存档。
+
+未登记时返回 `{"revision":0,"ttl_seconds":300,"servers":[]}`。按 [2.5.1](#251-登记游戏入口) 首次登记后，普通玩家和管理员在此接口得到同样的可用线路。
+
+```json
+{
+  "revision": 1,
+  "ttl_seconds": 300,
+  "servers": [
+    {
+      "map_id": "main",
+      "kind": "survival",
+      "endpoints": [
+        {"host": "play.example", "port": 25565},
+        {"host": "relay.example", "port": 30123}
+      ]
+    }
+  ]
+}
+```
+
+两条线路共用同一份地图 `main`。目录只用于本地匹配，不改变 API 请求地址或后端写权限。`sync_enabled` 仍控制原有写入。客户端只能在同站点、同账号下沿用未过期的目录，最多 300 秒。新目录撤销入口后立即停止同步。单人、局域网、Realms、未匹配和目录失效时只用本地地图。旧客户端不会检查目录，单独升级后端无法阻止它继续上报。
 
 ### 2.4 标点管理
 
@@ -76,13 +104,47 @@ Linux 上 `WORLDMAP_CPU_EXCLUDE` 可指定游戏服保留的 CPU，例如 `0-3`�
 
 | 方法与路径 | 鉴权 | 用途 |
 |---|---|---|
-| `GET /v1/map/settings` | `get_current_viewer` | 查看 `worldmap.*` 定时覆盖/清理设置、存储统计（全图/Diff 数与占用字节）及最近 10 次 `render_runs` 记录 |
-| `PATCH /v1/map/settings` | `require_role("admin")` | 运行时修改刷新周期、同步开关、`enable_pixel_delta`、`version_retention_count`、`version_retention_days`、`gc_interval_hours` |
+| `GET /v1/map/settings` | `get_current_viewer` | 查看定时覆盖和清理设置、存储统计及最近 10 次渲染记录。完整游戏入口仅管理员 JWT 可见 |
+| `PATCH /v1/map/settings` | `require_role("admin")` | 运行时修改刷新周期、同步开关、`enable_pixel_delta`、`version_retention_count`、`version_retention_days`、`gc_interval_hours`、`server_directory` |
 | `GET /v1/map/admin/render-progress` | `require_role("admin")` | 查看当前任务阶段、处理数量和最近一次结果 |
 | `POST /v1/map/admin/render-now` | `require_role("admin")` | 立即执行一次服务器 `.mca` 渲染与覆盖（支持 `dimension_key`、`force`、`discover_from_world`）。`background=true` 时立即返回运行状态，已有任务时返回 409 |
 | `POST /v1/map/admin/gc-now` | `require_role("admin")` | 立即按保留策略执行二阶段引用计数清理（裁剪过期版本行、删除零引用旧文件与残留 `.tmp/`），返回释放统计 |
 
 网页首次打开地图、切换维度时定位到 X=0、Z=0，点「居中」可查看已探索区域中心。渲染期间仅轮询进度，点「刷新」时才拉取最新地图。远景手动刷新可用已提交的 z-1 瓦片补上尚未汇总到 z-2 至 z-4 的区域。任务结束后核对各维度版本，只有当前维度发生变化时才同步地图。更新不移动视角，新瓦片解码完毕前保留旧图。
+
+#### 2.5.1 登记游戏入口
+
+由 `admin` 或 `owner` 使用 Bearer JWT 调用 `PATCH /v1/map/settings`。只登记已核实的游戏入口。下例的两条专用线路通向同一份生存存档，`mixed.example` 可能转到其他子服，创造服单独登记且停用。示例域名不代表实际配置。
+
+```json
+{
+  "server_directory": {
+    "servers": [
+      {
+        "map_id": "main",
+        "kind": "survival",
+        "enabled": true,
+        "endpoints": [
+          {"host": "play.example"},
+          {"host": "relay.example", "port": 30123},
+          {"host": "mixed.example", "shared_proxy": true}
+        ]
+      },
+      {
+        "map_id": "creative-01",
+        "kind": "creative",
+        "enabled": false,
+        "endpoints": [{"host": "build.example"}]
+      }
+    ]
+  }
+}
+```
+
+- `server_directory` 整份替换。省略或传 `null` 保留原登记，传 `{"server_directory":{"servers":[]}}` 撤销全部入口。每次替换在 `system.settings` 的 `worldmap.server_directory` 同一行原子递增 `revision`，并发保存以最后一次写入为准。请求中不传版本。任一登记无效返回 422，同批其他设置也不会落库。
+- `enabled` 默认为 `false`。首期仅允许启用 `main` 且 `kind=survival` 的地图。最多 64 张地图，每张登记 1 到 128 个入口。同一 `map_id` 只出现一次。共用代理必须标记 `shared_proxy: true`，它与停用地图都不会下发。检查重复地址时仍包含这些记录，混合代理只登记一次。
+- `host` 单独填写 ASCII 域名、IPv4 或 IPv6，禁止 URL、通配符、区域标识和 IPv4 映射 IPv6 地址。请直接登记 IPv4。国际化域名先转为 Punycode。域名转小写并去掉尾点，IPv6 接受括号写法，返回时压缩并去掉括号。`port` 是 1 到 65535 的整数，省略按 25565，返回时始终包含。按玩家输入的主机和端口登记，不解析 DNS 或 SRV。规范化后同址同端口重复或跨图冲突均拒绝。
+- 管理员从 PATCH 响应的 `server_directory` 或 GET 响应的 `settings.server_directory` 核实完整登记及版本。普通查看者、服务令牌代查和 `GET /v1/map/worlds` 都不返回该字段。
 
 ---
 

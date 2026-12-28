@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { deleteSheet, exportSheetCSV, type RowDetail } from '../../api/sheets'
@@ -14,19 +14,30 @@ import { useAuthStore } from '../../stores/auth'
 import { useSheetStore } from '../../stores/sheet'
 import { useSheetDetail } from '../../composables/useSheetDetail'
 import { useCompactLayout } from '../../composables/useCompactLayout'
-import ConstructionProgress from './ConstructionProgress.vue'
+import ErrorState from '../../components/feedback/ErrorState.vue'
 import QtyValue from '../../components/QtyValue.vue'
 import StackProgress from '../../components/StackProgress.vue'
 import {
   MODE_LOCK,
   MODE_PROGRESS,
+  filterMaterialRows,
   isSubRow,
+  materialShortfall,
   phaseLabel,
-  phaseTagType,
   statusLabel,
-  statusTagType,
 } from './sheetHelpers'
 import SheetArchiveDialog from './SheetArchiveDialog.vue'
+import MaterialActions from './MaterialActions.vue'
+
+const ConstructionProgress = defineAsyncComponent({
+  loader: () => import('./ConstructionProgress.vue'),
+  loadingComponent: () => h('p', { role: 'status' }, '正在加载施工图表…'),
+  errorComponent: () => h(ErrorState, {
+    message: '施工图表加载失败',
+    retryText: '重新加载页面',
+    onRetry: () => window.location.reload(),
+  }),
+})
 
 const route = useRoute()
 const router = useRouter()
@@ -34,13 +45,19 @@ const auth = useAuthStore()
 const sheetStore = useSheetStore()
 
 const sheetId = computed(() => Number(route.params.id))
-// 表格 ref：模板拥有，作依赖传入 composable（控制展开）
-const sheetTableRef = ref<any>()
+const expanded_materials = ref(new Set<number>())
+const sheetTableRef = ref({
+  toggleRowExpansion(row: RowDetail, expanded: boolean) {
+    if (expanded) expanded_materials.value.add(row.id)
+    else expanded_materials.value.delete(row.id)
+  },
+})
 
 const {
   sheet,
   loading,
   errorMsg,
+  retry,
   newRow,
   newSubRow,
   rowDrafts,
@@ -83,46 +100,115 @@ const {
   onRevokeManager,
 } = useSheetDetail({ sheetId, auth, sheetTableRef })
 
-// 归档文档预览（子组件拥有加载/blob 生命周期）
 const archiveVisible = ref(false)
-
+const management_visible = ref(false)
+const add_visible = ref(false)
+const add_pending = ref(false)
 const activeTab = ref<'materials' | 'progress'>('materials')
 const showTabs = computed(
   () => sheet.value?.status === 'constructing' || sheet.value?.status === 'archived',
 )
-// 从项目列表点进 constructing 态 → 默认展示「施工进度」tab（玩家先看施工概况，
-// 再手动切「材料清单」编辑）。archived → 保持「材料清单」（只读看清单更合理）。
-// 仅 sheet 首次加载（null→status）时按状态设默认；用户手动切换后不被覆盖
-//（status 不变则 watch 不再触发）。
+const requests_materials = computed(() => route.query.tab === 'materials')
+const player_id = computed(() => auth.player?.uuid ?? null)
+
 watch(
-  () => sheet.value?.status,
-  (status) => {
-    if (status === 'constructing') activeTab.value = 'progress'
-    if (status === 'collecting') activeTab.value = 'materials'
+  [() => sheet.value?.id, () => sheet.value?.status, requests_materials],
+  ([id, status, materials], [previous_id, previous_status, previously_requested]) => {
+    if (materials || status === 'collecting' || !id || (status === 'archived' && id !== previous_id)) {
+      activeTab.value = 'materials'
+    } else if (status === 'constructing' && (id !== previous_id || status !== previous_status || previously_requested)) {
+      activeTab.value = 'progress'
+    }
   },
+  { immediate: true },
 )
 
-const compact = useCompactLayout(820)
-const moreId = ref<number | null>(null)
-const moreRow = computed(() => sheet.value?.rows.find(r => r.id === moreId.value))
-const subParent = computed(() => sheet.value?.rows.find(r => r.id === subRowParentId.value))
-function closeMore() {
-  moreId.value = null
-}
+const compact = useCompactLayout(920)
+const material_query = ref('')
+const only_unfinished = ref(false)
+const has_filters = computed(() => !!material_query.value.trim() || only_unfinished.value)
+const filtered_materials = computed(() =>
+  filterMaterialRows(treeRows.value, material_query.value, only_unfinished.value),
+)
+const visible_materials = computed(() => filtered_materials.value.flatMap(row => {
+  const expanded = row.children.length > 0 &&
+    (has_filters.value || expanded_materials.value.has(row.id))
+  const parent = { row, expanded, expandable: row.children.length > 0 }
+  return expanded
+    ? [parent, ...row.children.map(child => ({ row: child, expanded: false, expandable: false }))]
+    : [parent]
+}))
+const ready_materials = computed(() => treeRows.value.filter(row => row.status === 'done').length)
+const more_id = ref<number | null>(null)
+const more_row = computed(() => sheet.value?.rows.find(row => row.id === more_id.value))
+const sub_parent = computed(() => sheet.value?.rows.find(row => row.id === subRowParentId.value))
+const can_add_material = computed(() => canEdit.value && !isReadOnly.value)
+const can_open_management = computed(() => can_add_material.value || !!sheet.value?.managers.length)
 
-function editMaterial(row: RowDetail) {
-  onStartEdit(row)
-  if (!compact.value) closeMore()
-}
-
-watch(editingRowId, (id) => {
-  if (id === null) closeMore()
+watch(isReadOnly, (read_only) => {
+  if (!read_only) return
+  management_visible.value = false
+  add_visible.value = false
 })
 
-// 用户拖拽过的列宽（key=列 label）——外置为 Vue 权威态。
-// 根因：el-table 在 :data 变化（treeRows 每轮新引用）时重算 min-width 列，覆盖内部拖拽态，
-// 导致用户拖拽的列宽刷新/轮询后丢失。把列宽外置 + localStorage 持久化后，刷新/轮询均回填。
-const COLUMN_WIDTHS_KEY = 'pch_sheet_col_widths'
+function close_more(): void {
+  const row = more_row.value
+  if (row && editingRowId.value === row.id) onCancelEdit(row)
+  more_id.value = null
+}
+
+async function save_material(row: RowDetail): Promise<void> {
+  await (isSubRow(row) ? onSaveSubRow(row) : onSaveRow(row))
+  if (editingRowId.value === null && more_id.value === row.id) more_id.value = null
+}
+
+async function add_material(): Promise<void> {
+  if (add_pending.value) return
+  const draft = newRow.value
+  const id = sheetId.value
+  add_pending.value = true
+  try {
+    await onAddRow()
+    if (sheetId.value === id && newRow.value !== draft) add_visible.value = false
+  } finally {
+    add_pending.value = false
+  }
+}
+
+function toggle_material(row: RowDetail): void {
+  sheetTableRef.value.toggleRowExpansion(row, !expanded_materials.value.has(row.id))
+}
+
+function row_key(entry: { row: RowDetail }): number {
+  return entry.row.id
+}
+
+function contributor_names(row: RowDetail): string {
+  if (row.mode === MODE_LOCK) return row.claimant_name || '—'
+  const contributors = row.contributors ?? []
+  const shown = contributors.slice(0, 2).map(person => person.display_name).join('、')
+  return contributors.length > 2 ? `${shown} 等 ${contributors.length} 人` : shown || '—'
+}
+
+function primary_material_action(row: RowDetail): '认领' | '上交材料' | '标记备齐' | undefined {
+  if (!player_id.value || isReadOnly.value || isRowFrozen(row)) return
+  if (canClaimRow(row)) return '认领'
+  if (row.mode === MODE_PROGRESS && row.status !== 'done') return '上交材料'
+  if (row.mode === MODE_LOCK && isClaimant(row) && row.status === 'claimed') return '标记备齐'
+}
+
+function act_on_material(row: RowDetail): void {
+  const action = primary_material_action(row)
+  if (action === '认领') void onClaim(row)
+  if (action === '上交材料') void onContribute(row)
+  if (action === '标记备齐') void onSetDelivery(row)
+}
+
+function has_material_actions(row: RowDetail): boolean {
+  return !isReadOnly.value && !isRowFrozen(row) && (canEdit.value || isClaimant(row))
+}
+
+const COLUMN_WIDTHS_KEY = 'pch_material_col_widths'
 
 function loadSavedColumnWidths(): Record<string, number> {
   try {
@@ -136,13 +222,12 @@ function loadSavedColumnWidths(): Record<string, number> {
 const columnWidths = ref<Record<string, number>>(loadSavedColumnWidths())
 
 function onHeaderDragEnd(newWidth: number, _oldWidth: number, column: { label?: string }): void {
-  if (!column?.label) return
-  if (compact.value) return
+  if (!column?.label || compact.value) return
   columnWidths.value = { ...columnWidths.value, [column.label]: Math.round(newWidth) }
   try {
     localStorage.setItem(COLUMN_WIDTHS_KEY, JSON.stringify(columnWidths.value))
   } catch {
-    // localStorage 不可用（隐私模式等）→ 仅内存态，忽略
+    // 存储不可用时保留当前会话的列宽。
   }
 }
 
@@ -169,10 +254,6 @@ async function onDeleteSheet(): Promise<void> {
   }
 }
 
-function back(): void {
-  router.push('/sheets')
-}
-
 async function onExportCSV(): Promise<void> {
   try {
     const csv = await exportSheetCSV(sheetId.value)
@@ -191,584 +272,728 @@ async function onExportCSV(): Promise<void> {
   }
 }
 
-// 加入施工按钮（RS-2：仅控可见性，后端 RBAC 兜底）。
-// 按钮出现条件：sheet 可写（非 archived）+ sheet 处于 collecting 或 constructing。
-// 按钮三态依赖 getMyConstruction 读后端活跃 participant（同一账号同时最多 1 个，后端约束）。
 const myConstruction = ref<MyConstructionResult | null>(null)
-const joinLoading = ref(false)
+const construction_status = ref<'idle' | 'loading' | 'error' | 'ready'>('idle')
+const join_pending = ref(false)
+let construction_request = 0
 
 const activeSheetId = computed(() => myConstruction.value?.active?.sheet_id ?? null)
 const joinButtonVisible = computed(
-  () =>
-    !!sheet.value &&
-    !isReadOnly.value &&
-    (sheet.value.status === 'collecting' || sheet.value.status === 'constructing'),
+  () => !!player_id.value &&
+    (sheet.value?.status === 'collecting' || sheet.value?.status === 'constructing'),
 )
-const joinButtonState = computed<'joined-here' | 'joined-elsewhere' | 'not-joined'>(() => {
-  const active = activeSheetId.value
-  if (active === null) return 'not-joined'
-  return active === sheetId.value ? 'joined-here' : 'joined-elsewhere'
+const joinButtonState = computed(() => {
+  if (activeSheetId.value === null) return 'not-joined'
+  return activeSheetId.value === sheetId.value ? 'joined-here' : 'joined-elsewhere'
 })
 
-async function loadMyConstruction(): Promise<void> {
+async function load_construction(): Promise<void> {
+  if (!joinButtonVisible.value || construction_status.value === 'loading' || join_pending.value) return
+  const request = ++construction_request
+  const id = sheetId.value
+  const player = player_id.value
+  const is_current = () => request === construction_request && id === sheetId.value &&
+    player === player_id.value && joinButtonVisible.value
+  construction_status.value = 'loading'
   try {
-    myConstruction.value = await getMyConstruction()
+    const result = await getMyConstruction()
+    if (!is_current()) return
+    myConstruction.value = result
+    construction_status.value = 'ready'
   } catch {
-    // 仅影响按钮文案，失败静默（401 由拦截器统一处理）
+    if (is_current()) construction_status.value = 'error'
   }
 }
 
-async function onJoinConstruction(): Promise<void> {
-  joinLoading.value = true
+async function join_or_switch_construction(): Promise<void> {
+  if (!joinButtonVisible.value || construction_status.value !== 'ready' || join_pending.value ||
+      joinButtonState.value === 'joined-here') return
+  const request = construction_request
+  const id = sheetId.value
+  const player = player_id.value
+  const other_id = activeSheetId.value
+  const still_current = captureAction(() => [player_id.value, activeSheetId.value])
+  const switching = other_id !== null
+  join_pending.value = true
   try {
-    myConstruction.value = await joinConstruction(sheetId.value)
-    ElMessage.success('已加入施工')
-  } catch (e: unknown) {
-    ElMessage.error(extractApiError(e) ?? '加入失败')
+    if (switching) {
+      const other_label = myConstruction.value?.active?.sheet_title ?? `#${other_id}`
+      try {
+        await ElMessageBox.confirm(
+          `切换到本项目会退出当前施工项目「${other_label}」，确认切换？`,
+          '切换施工项目',
+          { type: 'warning', confirmButtonText: '切换', cancelButtonText: '取消' },
+        )
+      } catch {
+        return
+      }
+    }
+    if (!still_current() || !joinButtonVisible.value) return
+    const result = await (switching ? switchConstruction(id) : joinConstruction(id))
+    if (request !== construction_request || id !== sheetId.value ||
+        player !== player_id.value || !joinButtonVisible.value) return
+    myConstruction.value = result
+    ElMessage.success(switching ? '已切换到本项目' : '已加入施工')
+  } catch (error: unknown) {
+    if (request === construction_request && id === sheetId.value && player === player_id.value) {
+      ElMessage.error(extractApiError(error) ?? (switching ? '切换失败' : '加入失败'))
+    }
   } finally {
-    joinLoading.value = false
+    join_pending.value = false
+    if (request !== construction_request) void load_construction()
   }
 }
 
-async function onSwitchConstruction(): Promise<void> {
-  const stillCurrent = captureAction(() => activeSheetId.value)
-  const otherTitle = myConstruction.value?.active?.sheet_title
-  const otherId = activeSheetId.value
-  const otherLabel = otherTitle ?? (otherId !== null ? `#${otherId}` : '其他项目')
-  try {
-    await ElMessageBox.confirm(
-      `切换到本项目会退出当前施工项目「${otherLabel}」，确认切换？`,
-      '切换施工项目',
-      { type: 'warning', confirmButtonText: '切换', cancelButtonText: '取消' },
-    )
-  } catch {
-    return // 用户取消
-  }
-  if (!stillCurrent()) return
-  joinLoading.value = true
-  try {
-    myConstruction.value = await switchConstruction(sheetId.value)
-    ElMessage.success('已切换到本项目')
-  } catch (e: unknown) {
-    ElMessage.error(extractApiError(e) ?? '切换失败')
-  } finally {
-    joinLoading.value = false
-  }
-}
+watch([sheetId, player_id, joinButtonVisible], () => {
+  construction_request += 1
+  myConstruction.value = null
+  construction_status.value = 'idle'
+  void load_construction()
+}, { immediate: true })
 
-onMounted(() => {
-  loadMyConstruction()
-})
-
-// 切换项目时重新加载（同一组件实例路由 param 变化）
 watch(sheetId, () => {
-  closeMore()
+  close_more()
   archiveVisible.value = false
-  loadMyConstruction()
+  management_visible.value = false
+  add_visible.value = false
+  material_query.value = ''
+  only_unfinished.value = false
+  expanded_materials.value.clear()
 })
 </script>
 
 <template>
-  <el-card v-loading="loading">
-    <template #header>
-      <div v-if="sheet" class="sheet-head">
-        <div class="sheet-actions">
-          <el-button link @click="back">返回项目列表</el-button>
-          <el-tag :type="phaseTagType(sheet.status)" effect="plain">{{ phaseLabel(sheet.status) }}</el-tag>
-          <span class="pch-note">所有者 {{ sheet.owner_name }}</span>
-        </div>
-        <div class="sheet-actions">
-          <h1 v-if="!titleEditing">{{ sheet.title }}</h1>
-          <template v-else>
-            <el-input v-model="titleDraft" aria-label="项目标题" maxlength="128" @keyup.enter="onSaveTitle" />
-            <el-button type="primary" @click="onSaveTitle">保存</el-button>
-            <el-button @click="() => { titleEditing = false; titleDraft = sheet!.title }">取消</el-button>
-          </template>
-          <el-button v-if="canManage && !isReadOnly && !titleEditing" link type="primary" @click="titleEditing = true">改标题</el-button>
-        </div>
-        <div class="sheet-actions">
-          <!-- 加入施工按钮（RS-2：仅控可见性，后端 RBAC 兜底）。
-               三态依赖 getMyConstruction 读后端活跃 participant：
-               - not-joined → 「加入施工」（joinConstruction，后端对本 sheet 幂等）
-               - joined-here → 「已在施工中」（禁用）
-               - joined-elsewhere → 「切换到此项目」（switchConstruction + 二次确认） -->
-          <template v-if="joinButtonVisible">
-            <el-button
-              v-if="joinButtonState === 'not-joined'"
-              size="small"
-              type="primary"
-              plain
-              :loading="joinLoading"
-              @click="onJoinConstruction"
-            >加入本项目施工</el-button>
-            <el-button
-              v-else-if="joinButtonState === 'joined-elsewhere'"
-              size="small"
-              type="warning"
-              plain
-              :loading="joinLoading"
-              @click="onSwitchConstruction"
-            >切换到此项目</el-button>
-            <el-button v-else size="small" type="info" plain disabled>已加入本项目施工</el-button>
-          </template>
-          <!-- 已归档：查看归档文档 -->
-          <el-button v-if="isReadOnly" size="small" @click="archiveVisible = true">查看归档文档</el-button>
-          <el-button size="small" plain @click="onExportCSV">下载 CSV</el-button>
-        </div>
-        <details v-if="!isReadOnly && canEdit" class="project-settings">
-          <summary>项目管理</summary>
-          <div class="sheet-actions">
-            <el-button v-if="sheet.status === 'collecting'" @click="onAdvance('constructing')">将项目转为施工中</el-button>
-            <el-button v-if="canManage" @click="onAdvance('archived')">
-              {{ sheet.status === 'collecting' ? '直接归档' : '标记施工完成并归档' }}
-            </el-button>
-            <el-button v-if="canManage" type="danger" plain @click="onDeleteSheet">删除项目</el-button>
-          </div>
-        </details>
-      </div>
-      <div v-else>项目详情</div>
-    </template>
-
-    <el-result v-if="errorMsg && !sheet" icon="error" title="加载失败" :sub-title="errorMsg" />
+  <div v-loading="loading" class="sheet-page">
+    <RouterLink class="back-link" to="/sheets">返回项目列表</RouterLink>
+    <ErrorState v-if="errorMsg && !sheet" :message="errorMsg" @retry="retry" />
 
     <template v-else-if="sheet">
+      <div v-if="errorMsg" role="status" class="sheet-meta">
+        {{ errorMsg }}
+        <el-button link type="primary" @click="retry">重试</el-button>
+      </div>
+      <header class="sheet-head">
+        <div class="sheet-heading">
+          <h1>{{ sheet.title }}</h1>
+          <div class="sheet-meta">
+            <span>{{ phaseLabel(sheet.status) }}</span>
+            <span>所有者 {{ sheet.owner_name }}</span>
+          </div>
+        </div>
+        <div class="sheet-actions">
+          <template v-if="joinButtonVisible">
+            <div v-if="construction_status === 'error'" class="sheet-actions construction-error" role="status">
+              <span>暂时无法读取施工状态</span>
+              <el-button link @click="load_construction">重试施工状态</el-button>
+            </div>
+            <span v-else-if="construction_status === 'loading'" class="construction-error" role="status">正在读取施工状态</span>
+            <template v-else-if="construction_status === 'ready'">
+              <span v-if="joinButtonState === 'joined-here'" class="joined-status">已加入施工</span>
+              <el-button v-else type="primary" :loading="join_pending" @click="join_or_switch_construction">
+                {{ joinButtonState === 'joined-elsewhere' ? '切换到此项目' : '加入施工' }}
+              </el-button>
+            </template>
+          </template>
+          <el-button v-if="isReadOnly" @click="archiveVisible = true">查看归档文档</el-button>
+          <el-button v-if="can_open_management" @click="management_visible = true">
+            {{ can_add_material ? '项目管理' : '协管员' }}
+          </el-button>
+          <el-button v-if="!can_add_material" link @click="onExportCSV">下载 CSV</el-button>
+        </div>
+        <div v-if="treeRows.length" class="material-overview">
+          <label for="material-ready">主材料备齐 <strong>{{ ready_materials }} / {{ treeRows.length }} 项</strong></label>
+          <progress id="material-ready" :value="ready_materials" :max="treeRows.length" />
+        </div>
+      </header>
+
       <el-tabs v-model="activeTab" :class="{ 'materials-only': !showTabs }">
         <el-tab-pane label="材料清单" name="materials">
-          <div v-if="!isReadOnly" class="pch-toolbar">
-            <span>协管员</span>
-            <span v-if="sheet.managers.length === 0" class="pch-dash">无</span>
-            <span v-for="m in sheet.managers" :key="m.web_account_id" class="manager-entry">
-              {{ m.display_name }}
-              <el-button v-if="isSelfManager(m)" link @click="onRevokeManager(m.web_account_id)">退出协管</el-button>
-              <el-button v-else-if="canManage" link :aria-label="`撤销${m.display_name}的协管权限`" @click="onRevokeManager(m.web_account_id)">撤销协管权限</el-button>
-            </span>
-            <template v-if="canManage">
-              <el-autocomplete
-                v-model="managerInputName"
-                :fetch-suggestions="(q: string, cb: (r: { player_uuid: string; player_name: string; display_name: string }[]) => void) => searchPlayers(q).then(cb).catch(() => cb([]))"
-                aria-label="选择协管员" placeholder="玩家名或昵称"
-                value-key="display_name"
-                size="small"
-                style="width: 240px;"
-                @select="(item: { player_uuid: string }) => { managerPickedUuid = item.player_uuid }"
-                @input="managerPickedUuid = ''"
-              >
-                <!-- #41：主显昵称（display_name），与游戏名不同时副显游戏名提示 -->
-                <template #default="{ item }">
-                  <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px;">
-                    <span>{{ item.display_name }}</span>
-                    <span v-if="item.display_name !== item.player_name" class="pch-note">{{ item.player_name }}</span>
-                  </div>
-                </template>
-              </el-autocomplete>
-              <el-button size="small" type="primary" plain @click="onGrantManager">添加协管员</el-button>
-            </template>
+          <div class="material-toolbar">
+            <h2 v-if="!showTabs">材料清单</h2>
+            <div class="material-filters">
+              <el-input
+                v-model="material_query"
+                aria-label="搜索物品名或注册名"
+                placeholder="搜索物品名或注册名"
+                clearable
+              />
+              <el-checkbox v-model="only_unfinished">仅未完成</el-checkbox>
+            </div>
+            <el-button v-if="can_add_material" class="add-material" @click="add_visible = true">新增材料</el-button>
           </div>
-          <details v-if="canEdit && !isReadOnly" class="add-material" :open="!compact || !treeRows.length">
-            <summary>新增材料</summary>
-            <el-form label-position="top" class="material-fields" @submit.prevent="onAddRow">
-              <el-form-item label="物品名"><el-input v-model="newRow.item_name" maxlength="128" /></el-form-item>
-              <el-form-item label="注册名（可选）"><el-input v-model="newRow.registry_id" placeholder="minecraft:stone" maxlength="128" /></el-form-item>
-              <el-form-item label="需求数量"><el-input-number v-model="newRow.need_qty" :min="0" controls-position="right" /></el-form-item>
-              <el-form-item label="模式">
-                <el-select v-model="newRow.mode">
-                  <el-option :value="0" label="锁定" />
-                  <el-option :value="1" label="进度" />
-                </el-select>
-              </el-form-item>
-              <el-form-item label="排序"><el-input-number v-model="newRow.sort_order" :min="0" controls-position="right" /></el-form-item>
-              <el-button native-type="submit" type="primary">添加材料</el-button>
-            </el-form>
-          </details>
 
-          <!-- 树状表格：顶层行 + 嵌套子行（el-table tree mode）。indent 加大让父子层级更直观 -->
           <el-table
-            ref="sheetTableRef"
-            :data="treeRows"
-            border
-            row-key="id"
-            :indent="compact ? 12 : 24"
+            v-if="visible_materials.length"
+            :key="compact ? 'compact' : 'table'"
+            aria-label="材料清单"
+            :data="visible_materials"
+            :row-key="row_key"
             :show-header="!compact"
             :class="{ 'compact-materials': compact }"
-            :tree-props="{ children: 'children' }"
             @header-dragend="onHeaderDragEnd"
           >
-            <template v-if="!compact">
-              <el-table-column label="物品名" min-width="144" class-name="tree-name-col" :width="columnWidths['物品名']">
-                <template #default="{ row }">
-                  <el-input
-                    v-if="canEdit && !isReadOnly && editingRowId === row.id"
-                    v-model="rowDrafts[row.id].item_name"
-                    maxlength="128"
-                  />
-                  <span v-else>{{ row.item_name }}</span>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="注册名" min-width="144" :width="columnWidths['注册名']">
-                <template #default="{ row }">
-                  <el-input
-                    v-if="canEdit && !isReadOnly && editingRowId === row.id"
-                    v-model="rowDrafts[row.id].registry_id"
-                    placeholder="minecraft:stone"
-                    maxlength="128"
-                    size="small"
-                  />
-                  <span v-else-if="row.registry_id" class="pch-note">{{ row.registry_id }}</span>
-                  <span v-else class="pch-dash">—</span>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="需要数量" align="right" :width="columnWidths['需要数量'] ?? 100">
-                <template #default="{ row }">
-                  <el-input-number
-                    v-if="canEdit && !isReadOnly && editingRowId === row.id && !isSubRow(row)"
-                    v-model="rowDrafts[row.id].need_qty"
-                    :min="0"
-                    placeholder="数量"
-                    controls-position="right"
-                    size="small"
-                  />
-                  <span v-else>{{ row.need_qty }}</span>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="倍数" align="right" :width="columnWidths['倍数'] ?? 88">
-                <template #default="{ row }">
-                  <template v-if="isSubRow(row)">
-                    <el-input-number
-                      v-if="canEdit && !isReadOnly && editingRowId === row.id"
-                      v-model="rowDrafts[row.id].qty_per_unit"
-                      :min="0.01"
-                      :step="0.5"
-                      :precision="2"
-                      controls-position="right"
-                      size="small"
-                    />
-                    <span v-else>{{ row.qty_per_unit }}</span>
-                  </template>
-                  <span v-else class="pch-dash">—</span>
-                </template>
-              </el-table-column>
-
-              <!-- 换算列：库存记数排版（盒/组/个精确分段，等宽对齐），非 formatQty 的单一近似量级 -->
-              <el-table-column label="换算" align="right" :width="columnWidths['换算'] ?? 104" class-name="pch-num-col">
-                <template #default="{ row }">
-                  <QtyValue :value="row.need_qty" />
-                </template>
-              </el-table-column>
-
-              <!-- 模式列：可编辑行均可切换（issue #80：子行独立选模式，父行切换不再级联子行） -->
-              <el-table-column label="模式" :width="columnWidths['模式'] ?? 80">
-                <template #default="{ row }">
-                  <el-select
-                    v-if="canEdit && !isReadOnly && editingRowId === row.id"
-                    v-model="rowDrafts[row.id].mode"
-                    size="small"
+            <el-table-column label="物品" min-width="168" :width="compact ? undefined : columnWidths['物品']">
+              <template #default="{ row: entry }">
+                <div class="material-name" :class="{ 'sub-material': isSubRow(entry.row) }">
+                  <button
+                    v-if="entry.expandable && !has_filters"
+                    type="button"
+                    class="material-expand"
+                    :aria-expanded="entry.expanded"
+                    :aria-label="`${entry.expanded ? '收起' : '展开'}${entry.row.item_name}的子物品`"
+                    @click="toggle_material(entry.row)"
                   >
-                    <el-option :value="0" label="锁定" />
-                    <el-option :value="1" label="进度" />
-                  </el-select>
-                  <span v-else>{{ row.mode === 1 ? '进度' : '锁定' }}</span>
-                </template>
-              </el-table-column>
-
-              <!-- 认领者/贡献者列：lock 显单人 claimant_name；progress 显 contributors 多人 tag -->
-              <el-table-column label="认领者 / 贡献者" :width="columnWidths['认领者 / 贡献者'] ?? columnWidths['认领者'] ?? 132">
-                <template #default="{ row }">
-                  <template v-if="row.mode === MODE_PROGRESS">
-                    <template v-if="row.contributors && row.contributors.length">
-                      <el-tag
-                        v-for="c in row.contributors"
-                        :key="c.account_id ?? c.member_uuids[0]"
-                        size="small"
-                        style="margin: 2px;"
-                      >
-                        {{ c.display_name }}
-                      </el-tag>
-                    </template>
-                    <span v-else class="pch-dash">—</span>
-                  </template>
-                  <template v-else>
-                    <span v-if="row.claimant_name">{{ row.claimant_name }}</span>
-                    <span v-else class="pch-dash">—</span>
-                  </template>
-                </template>
-              </el-table-column>
-
-              <!-- 状态列：el-tag，open 灰/claimed 蓝/done 绿 -->
-              <el-table-column label="状态" :width="columnWidths['状态'] ?? 80" align="center">
-                <template #default="{ row }">
-                  <el-tag
-                    v-if="!isRowFrozen(row)"
-                    :type="statusTagType(row.status as 'open' | 'claimed' | 'done')"
-                    size="small"
-                  >
-                    {{ statusLabel(row.status, row.mode) }}
-                  </el-tag>
-                  <el-tag v-else type="info" size="small" effect="plain">已锁定</el-tag>
-                </template>
-              </el-table-column>
-
-              <!-- 交付进度列：lock/progress 均显 delivered/need（issue #80：lock 子行可见「完毕」进度） -->
-              <el-table-column label="交付进度" :width="columnWidths['交付进度'] ?? 196">
-                <template #default="{ row }">
-                  <!-- 刻度锚在「组」边界（玩家按组搬箱），≤32 组可见刻度 -->
-                  <div class="pch-delivery">
-                    <span v-if="row.need_qty > 0" class="pch-delivery__nums">
-                      <QtyValue :value="row.delivered_qty" />
-                      <span class="pch-delivery__sep">/</span>
-                      <QtyValue :value="row.need_qty" muted />
-                    </span>
-                    <StackProgress :delivered="row.delivered_qty" :need="row.need_qty" />
-                  </div>
-                </template>
-              </el-table-column>
-
-              <!-- 排序列：拥有者可编辑 -->
-              <el-table-column label="排序" align="right" :width="columnWidths['排序'] ?? 84">
-                <template #default="{ row }">
-                  <el-input-number
-                    v-if="canEdit && !isReadOnly && editingRowId === row.id"
-                    v-model="rowDrafts[row.id].sort_order"
-                    :min="0"
-                    placeholder="排序"
-                    controls-position="right"
-                    size="small"
-                  />
-                  <span v-else>{{ row.sort_order }}</span>
-                </template>
-              </el-table-column>
-
-            </template>
-            <el-table-column
-              v-if="compact || !isReadOnly"
-              :key="compact ? 'mobile' : 'actions'"
-              label="操作"
-              :width="compact ? undefined : columnWidths['操作'] ?? 184"
-              :fixed="compact ? false : 'right'"
-            >
-              <template #default="{ row }">
-                <div class="material-body">
-                  <div v-if="compact" class="material-name">
-                    <strong>{{ row.item_name }}</strong>
-                    <span>{{ isRowFrozen(row) ? '已锁定' : statusLabel(row.status, row.mode) }}</span>
-                  </div>
-                  <div v-if="compact" class="pch-delivery">
-                    <span v-if="row.need_qty > 0">已交 {{ row.delivered_qty }} / {{ row.need_qty }} 个</span>
-                    <StackProgress :delivered="row.delivered_qty" :need="row.need_qty" />
-                  </div>
-                  <div class="sheet-actions">
-                    <template v-if="!isReadOnly && !isRowFrozen(row)">
-                      <template v-if="editingRowId === row.id && !compact && canEdit">
-                        <el-button type="primary" @click="isSubRow(row) ? onSaveSubRow(row) : onSaveRow(row)">保存</el-button>
-                        <el-button @click="onCancelEdit(row)">取消</el-button>
-                      </template>
-                      <template v-else>
-                        <el-button v-if="canClaimRow(row)" type="primary" @click="onClaim(row)">认领</el-button>
-                        <el-button v-if="row.mode === MODE_PROGRESS && row.status !== 'done' && auth.player" type="primary" @click="onContribute(row)">上交材料</el-button>
-                        <el-button v-if="row.mode === MODE_LOCK && isClaimant(row) && row.status === 'claimed'" type="primary" @click="onSetDelivery(row)">备齐</el-button>
-                      </template>
-                    </template>
-                    <span v-if="isRowFrozen(row)" class="pch-note">父行已备齐，子行已锁定</span>
-                    <el-button
-                      v-if="compact || (!isRowFrozen(row) && editingRowId !== row.id && (canEdit || isClaimant(row)))"
-                      :aria-label="`${row.item_name}的更多操作`"
-                      @click="moreId = row.id"
-                    >更多</el-button>
-                  </div>
+                    <span class="material-chevron" :class="{ 'is-expanded': entry.expanded }" aria-hidden="true" />
+                    <span class="child-count">{{ entry.row.children.length }}</span>
+                  </button>
+                  <span v-if="isSubRow(entry.row)" class="sub-marker">子物品</span>
+                  <strong>{{ entry.row.item_name }}</strong>
                 </div>
+                <template v-if="compact">
+                  <div class="mobile-numbers">
+                    <span>需求 <QtyValue :value="entry.row.need_qty" /></span>
+                    <strong
+                      v-if="entry.row.need_qty > 0 && entry.row.status !== 'done' && !isRowFrozen(entry.row)"
+                    >缺 <QtyValue :value="materialShortfall(entry.row)" /></strong>
+                    <span>已交 <QtyValue :value="entry.row.delivered_qty" muted /></span>
+                  </div>
+                  <StackProgress :delivered="entry.row.delivered_qty" :need="entry.row.need_qty" />
+                  <div class="material-state">
+                    <span>{{ isRowFrozen(entry.row) ? '父项已备齐，子项已锁定' : statusLabel(entry.row.status, entry.row.mode) }}</span>
+                    <span v-if="contributor_names(entry.row) !== '—'">{{ contributor_names(entry.row) }}</span>
+                  </div>
+                  <MaterialActions
+                    :name="entry.row.item_name"
+                    :primary="primary_material_action(entry.row)"
+                    :has_actions="has_material_actions(entry.row)"
+                    @act="act_on_material(entry.row)"
+                    @details="more_id = entry.row.id"
+                  />
+                </template>
               </template>
             </el-table-column>
+
+            <template v-if="!compact">
+              <el-table-column label="需求与缺口" min-width="140" :width="columnWidths['需求与缺口']">
+                <template #default="{ row: { row } }">
+                  <div class="material-quantity">
+                    <strong v-if="row.need_qty > 0 && row.status !== 'done' && !isRowFrozen(row)">
+                      缺 <QtyValue :value="materialShortfall(row)" />
+                    </strong>
+                    <span>需求 {{ row.need_qty.toLocaleString('zh-CN') }} 个</span>
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="交付" min-width="160" :width="columnWidths['交付']">
+                <template #default="{ row: { row } }">
+                  <div class="material-quantity">
+                    <div class="delivery-summary">
+                      <span>已交 <QtyValue :value="row.delivered_qty" muted /></span>
+                      <span>{{ isRowFrozen(row) ? '父项已备齐，子项已锁定' : statusLabel(row.status, row.mode) }}</span>
+                    </div>
+                    <StackProgress :delivered="row.delivered_qty" :need="row.need_qty" />
+                  </div>
+                </template>
+              </el-table-column>
+              <el-table-column label="认领者 / 贡献者" min-width="144" :width="columnWidths['认领者 / 贡献者']">
+                <template #default="{ row: { row } }">{{ contributor_names(row) }}</template>
+              </el-table-column>
+              <el-table-column label="操作" :width="columnWidths['操作'] ?? 156">
+                <template #default="{ row: { row } }">
+                  <MaterialActions
+                    :name="row.item_name"
+                    :primary="primary_material_action(row)"
+                    :has_actions="has_material_actions(row)"
+                    @act="act_on_material(row)"
+                    @details="more_id = row.id"
+                  />
+                </template>
+              </el-table-column>
+            </template>
           </el-table>
+          <div v-else class="material-empty">
+            <span>{{ has_filters ? '没有符合条件的材料' : '还没有材料' }}</span>
+            <el-button v-if="has_filters" link @click="material_query = ''; only_unfinished = false">清除筛选</el-button>
+          </div>
         </el-tab-pane>
-        <el-tab-pane v-if="showTabs" label="施工进度" name="progress">
+        <el-tab-pane v-if="showTabs" label="施工进度" name="progress" lazy>
           <ConstructionProgress :sheet-id="sheetId" />
         </el-tab-pane>
       </el-tabs>
-    </template>
-  </el-card>
 
+      <el-dialog
+        v-model="management_visible"
+        :title="can_add_material ? '项目管理' : '协管员'"
+        width="min(520px, calc(100vw - 32px))"
+      >
+        <div class="management-panel">
+          <section v-if="canManage && !isReadOnly">
+            <h3>项目标题</h3>
+            <el-form v-if="titleEditing" label-position="top" @submit.prevent="onSaveTitle">
+              <el-form-item for="edit-project-title" label="新标题">
+                <el-input id="edit-project-title" v-model="titleDraft" maxlength="128" />
+              </el-form-item>
+              <div class="sheet-actions">
+                <el-button type="primary" native-type="submit">保存标题</el-button>
+                <el-button @click="titleEditing = false; titleDraft = sheet.title">取消</el-button>
+              </div>
+            </el-form>
+            <div v-else class="sheet-actions">
+              <span>{{ sheet.title }}</span>
+              <el-button link @click="titleEditing = true">改标题</el-button>
+            </div>
+          </section>
+
+          <section>
+            <h3 v-if="can_add_material">协管员</h3>
+            <div v-if="!sheet.managers.length" class="sheet-meta">暂无协管员</div>
+            <ul v-else class="manager-list">
+              <li v-for="manager in sheet.managers" :key="manager.web_account_id" class="sheet-actions">
+                <span>{{ manager.display_name }}</span>
+                <template v-if="!isReadOnly">
+                  <el-button v-if="isSelfManager(manager)" link @click="onRevokeManager(manager.web_account_id)">退出协管</el-button>
+                  <el-button v-else-if="canManage" link :aria-label="`撤销${manager.display_name}的协管权限`" @click="onRevokeManager(manager.web_account_id)">撤销权限</el-button>
+                </template>
+              </li>
+            </ul>
+            <div v-if="canManage && !isReadOnly" class="manager-form">
+              <label for="manager-name">选择协管员</label>
+              <div class="sheet-actions">
+                <el-autocomplete
+                  id="manager-name"
+                  v-model="managerInputName"
+                  :fetch-suggestions="(q: string, cb: (r: { player_uuid: string; player_name: string; display_name: string }[]) => void) => searchPlayers(q).then(cb).catch(() => cb([]))"
+                  placeholder="玩家名或昵称"
+                  value-key="display_name"
+                  @select="(item: { player_uuid: string }) => { managerPickedUuid = item.player_uuid }"
+                  @input="managerPickedUuid = ''"
+                >
+                  <template #default="{ item }">
+                    <div class="manager-suggestion">
+                      <span>{{ item.display_name }}</span>
+                      <span v-if="item.display_name !== item.player_name" class="sheet-meta">{{ item.player_name }}</span>
+                    </div>
+                  </template>
+                </el-autocomplete>
+                <el-button @click="onGrantManager">添加协管员</el-button>
+              </div>
+            </div>
+          </section>
+
+          <section v-if="can_add_material">
+            <h3>项目阶段与文件</h3>
+            <div class="sheet-actions">
+              <el-button v-if="sheet.status === 'collecting'" @click="onAdvance('constructing')">转为施工中</el-button>
+              <el-button v-if="canManage" @click="onAdvance('archived')">
+                {{ sheet.status === 'collecting' ? '直接归档' : '完工并归档' }}
+              </el-button>
+              <el-button @click="onExportCSV">下载 CSV</el-button>
+            </div>
+          </section>
+          <div v-if="canManage && !isReadOnly" class="delete-project">
+            <el-button type="danger" plain @click="onDeleteSheet">删除项目</el-button>
+          </div>
+        </div>
+      </el-dialog>
+
+      <el-dialog
+        v-if="can_add_material"
+        v-model="add_visible"
+        title="新增材料"
+        width="min(440px, calc(100vw - 32px))"
+      >
+        <el-form label-position="top" @submit.prevent="add_material">
+          <el-form-item for="new-material-name" label="物品名">
+            <el-input id="new-material-name" v-model="newRow.item_name" maxlength="128" />
+          </el-form-item>
+          <el-form-item for="new-material-id" label="注册名（选填）">
+            <el-input id="new-material-id" v-model="newRow.registry_id" placeholder="minecraft:stone" maxlength="128" />
+          </el-form-item>
+          <div class="material-fields">
+            <el-form-item for="new-material-need" label="需求数量">
+              <el-input-number id="new-material-need" v-model="newRow.need_qty" :min="0" :controls="false" />
+            </el-form-item>
+            <el-form-item for="new-material-mode" label="模式">
+              <el-select id="new-material-mode" v-model="newRow.mode">
+                <el-option :value="MODE_LOCK" label="锁定" />
+                <el-option :value="MODE_PROGRESS" label="进度" />
+              </el-select>
+            </el-form-item>
+            <el-form-item for="new-material-sort" label="排序">
+              <el-input-number id="new-material-sort" v-model="newRow.sort_order" :min="0" :controls="false" />
+            </el-form-item>
+          </div>
+          <div class="sheet-actions dialog-actions">
+            <el-button @click="add_visible = false">取消</el-button>
+            <el-button native-type="submit" type="primary" :loading="add_pending">添加材料</el-button>
+          </div>
+        </el-form>
+      </el-dialog>
+    </template>
+  </div>
   <el-dialog
-    v-if="moreRow"
+    v-if="more_row"
     :model-value="true"
-    :title="moreRow.item_name"
+    :title="more_row.item_name"
     width="min(440px, calc(100vw - 32px))"
-    @close="editingRowId === moreRow.id ? onCancelEdit(moreRow) : closeMore()"
+    @close="close_more"
   >
-    <el-form v-if="compact && canEdit && !isReadOnly && !isRowFrozen(moreRow) && editingRowId === moreRow.id" label-position="top">
-      <el-form-item label="物品名"><el-input v-model="rowDrafts[moreRow.id].item_name" maxlength="128" /></el-form-item>
-      <el-form-item label="注册名"><el-input v-model="rowDrafts[moreRow.id].registry_id" maxlength="128" /></el-form-item>
-      <el-form-item v-if="isSubRow(moreRow)" label="倍数"><el-input-number v-model="rowDrafts[moreRow.id].qty_per_unit" :min="0.01" :step="0.5" :precision="2" /></el-form-item>
-      <el-form-item v-else label="需求数量"><el-input-number v-model="rowDrafts[moreRow.id].need_qty" :min="0" /></el-form-item>
-      <el-form-item label="模式">
-        <el-select v-model="rowDrafts[moreRow.id].mode">
+    <el-form v-if="canEdit && !isReadOnly && !isRowFrozen(more_row) && editingRowId === more_row.id && rowDrafts[more_row.id]" label-position="top" @submit.prevent="save_material(more_row)">
+      <el-form-item for="edit-material-name" label="物品名"><el-input id="edit-material-name" v-model="rowDrafts[more_row.id].item_name" maxlength="128" /></el-form-item>
+      <el-form-item for="edit-material-id" label="注册名"><el-input id="edit-material-id" v-model="rowDrafts[more_row.id].registry_id" maxlength="128" /></el-form-item>
+      <el-form-item v-if="isSubRow(more_row)" for="edit-material-factor" label="每件父项用量"><el-input-number id="edit-material-factor" v-model="rowDrafts[more_row.id].qty_per_unit" :min="0.01" :step="0.5" :precision="2" /></el-form-item>
+      <el-form-item v-else for="edit-material-need" label="需求数量"><el-input-number id="edit-material-need" v-model="rowDrafts[more_row.id].need_qty" :min="0" /></el-form-item>
+      <el-form-item for="edit-material-mode" label="模式">
+        <el-select id="edit-material-mode" v-model="rowDrafts[more_row.id].mode">
           <el-option :value="0" label="锁定" />
           <el-option :value="1" label="进度" />
         </el-select>
       </el-form-item>
-      <el-form-item label="排序"><el-input-number v-model="rowDrafts[moreRow.id].sort_order" :min="0" /></el-form-item>
-      <el-button type="primary" @click="isSubRow(moreRow) ? onSaveSubRow(moreRow) : onSaveRow(moreRow)">保存</el-button>
-      <el-button @click="onCancelEdit(moreRow)">取消</el-button>
+      <el-form-item for="edit-material-sort" label="排序"><el-input-number id="edit-material-sort" v-model="rowDrafts[more_row.id].sort_order" :min="0" /></el-form-item>
+      <el-button type="primary" native-type="submit">保存</el-button>
+      <el-button @click="close_more">取消</el-button>
     </el-form>
     <template v-else>
       <dl class="material-meta">
-        <dt>注册名</dt><dd>{{ moreRow.registry_id || '—' }}</dd>
-        <dt>需求数量</dt><dd>{{ moreRow.need_qty }} 个（<QtyValue :value="moreRow.need_qty" />）</dd>
-        <dt>已交数量</dt><dd>{{ moreRow.delivered_qty }} 个（<QtyValue :value="moreRow.delivered_qty" />）</dd>
-        <template v-if="isSubRow(moreRow)">
-          <dt>倍数</dt><dd>{{ moreRow.qty_per_unit }}</dd>
+        <dt>注册名</dt><dd>{{ more_row.registry_id || '—' }}</dd>
+        <dt>需求数量</dt><dd>{{ more_row.need_qty }} 个（<QtyValue :value="more_row.need_qty" />）</dd>
+        <dt>已交数量</dt><dd>{{ more_row.delivered_qty }} 个（<QtyValue :value="more_row.delivered_qty" />）</dd>
+        <template v-if="isSubRow(more_row)">
+          <dt>每件父项用量</dt><dd>{{ more_row.qty_per_unit }}</dd>
         </template>
-        <dt>排序</dt><dd>{{ moreRow.sort_order }}</dd>
-        <dt>模式</dt><dd>{{ moreRow.mode === MODE_PROGRESS ? '进度' : '锁定' }}</dd>
-        <template v-if="moreRow.mode === MODE_PROGRESS">
-          <dt>贡献者</dt><dd>{{ moreRow.contributors.map(c => c.display_name).join('、') || '—' }}</dd>
+        <dt>排序</dt><dd>{{ more_row.sort_order }}</dd>
+        <dt>模式</dt><dd>{{ more_row.mode === MODE_PROGRESS ? '进度' : '锁定' }}</dd>
+        <template v-if="more_row.mode === MODE_PROGRESS">
+          <dt>贡献者</dt>
+          <dd v-if="!more_row.contributors?.length">—</dd>
+          <dd v-else>
+            <ul class="contributor-list">
+              <li v-for="person in more_row.contributors" :key="person.account_id ?? person.member_uuids[0]">
+                {{ person.display_name }} · {{ person.contributed_qty }} 个
+              </li>
+            </ul>
+          </dd>
         </template>
-        <template v-else><dt>认领者</dt><dd>{{ moreRow.claimant_name || '—' }}</dd></template>
+        <template v-else><dt>认领者</dt><dd>{{ more_row.claimant_name || '—' }}</dd></template>
       </dl>
-      <div v-if="!isReadOnly && !isRowFrozen(moreRow)" class="sheet-actions">
-        <el-button v-if="canEdit" @click="editMaterial(moreRow)">编辑</el-button>
-        <el-button v-if="canEdit && !isSubRow(moreRow) && moreRow.status !== 'done'" @click="onStartSubRow(moreRow); closeMore()">添加子物品</el-button>
-        <el-button v-if="canEdit && moreRow.mode === MODE_PROGRESS" @click="onAdjustProgress(moreRow); closeMore()">调整进度</el-button>
-        <el-button v-if="canReleaseRow(moreRow) && ((canEdit && moreRow.status !== 'open') || (isClaimant(moreRow) && moreRow.status === 'claimed'))" @click="onRelease(moreRow); closeMore()">{{ canEdit ? '解除锁定' : '放弃' }}</el-button>
-        <el-button v-if="moreRow.mode === MODE_LOCK && (isClaimant(moreRow) || canEdit) && moreRow.status === 'done'" @click="onReject(moreRow); closeMore()">打回</el-button>
-        <el-button v-if="canEdit" type="danger" plain @click="isSubRow(moreRow) ? onDeleteSubRow(moreRow) : onDeleteRow(moreRow); closeMore()">删除材料</el-button>
+      <div v-if="!isReadOnly && !isRowFrozen(more_row)" class="sheet-actions">
+        <el-button v-if="canEdit" @click="onStartEdit(more_row)">编辑</el-button>
+        <el-button v-if="canEdit && !isSubRow(more_row) && more_row.status !== 'done'" @click="onStartSubRow(more_row); close_more()">添加子物品</el-button>
+        <el-button v-if="canEdit && more_row.mode === MODE_PROGRESS" @click="onAdjustProgress(more_row); close_more()">调整进度</el-button>
+        <el-button v-if="canReleaseRow(more_row) && ((canEdit && more_row.status !== 'open') || (isClaimant(more_row) && more_row.status === 'claimed'))" @click="onRelease(more_row); close_more()">{{ canEdit ? '解除锁定' : '放弃' }}</el-button>
+        <el-button v-if="more_row.mode === MODE_LOCK && (isClaimant(more_row) || canEdit) && more_row.status === 'done'" @click="onReject(more_row); close_more()">打回</el-button>
+        <el-button v-if="canEdit" type="danger" plain @click="isSubRow(more_row) ? onDeleteSubRow(more_row) : onDeleteRow(more_row); close_more()">删除材料</el-button>
       </div>
     </template>
   </el-dialog>
 
   <el-dialog
-    v-if="subParent && newSubRow[subParent.id] && canEdit && !isReadOnly && subParent.status !== 'done'"
+    v-if="sub_parent && newSubRow[sub_parent.id] && canEdit && !isReadOnly && sub_parent.status !== 'done'"
     :model-value="true"
-    :title="`为「${subParent.item_name}」添加子物品`"
+    :title="`为「${sub_parent.item_name}」添加子物品`"
     width="min(440px, calc(100vw - 32px))"
     @close="subRowParentId = null"
   >
     <el-form label-position="top">
-      <el-form-item label="物品名（可选）"><el-input v-model="newSubRow[subParent.id].item_name" placeholder="留空按注册名翻译，名称自动添加父项前缀" maxlength="128" /></el-form-item>
-      <el-form-item label="注册名"><el-input v-model="newSubRow[subParent.id].registry_id" placeholder="minecraft:stick" maxlength="128" /></el-form-item>
-      <el-form-item label="倍数">
-        <el-input-number v-model="newSubRow[subParent.id].qty_per_unit" :min="0.01" :step="0.5" :precision="2" controls-position="right" />
-        <span class="pch-note">× {{ subParent.need_qty }} = {{ Math.ceil(subParent.need_qty * newSubRow[subParent.id].qty_per_unit) }}</span>
+      <el-form-item for="sub-material-name" label="物品名（可选）"><el-input id="sub-material-name" v-model="newSubRow[sub_parent.id].item_name" placeholder="留空按注册名翻译，名称自动添加父项前缀" maxlength="128" /></el-form-item>
+      <el-form-item for="sub-material-id" label="注册名"><el-input id="sub-material-id" v-model="newSubRow[sub_parent.id].registry_id" placeholder="minecraft:stick" maxlength="128" /></el-form-item>
+      <el-form-item for="sub-material-factor" label="每件父项用量">
+        <el-input-number id="sub-material-factor" v-model="newSubRow[sub_parent.id].qty_per_unit" :min="0.01" :step="0.5" :precision="2" controls-position="right" />
+        <span class="pch-note">× {{ sub_parent.need_qty }} = {{ Math.ceil(sub_parent.need_qty * newSubRow[sub_parent.id].qty_per_unit) }}</span>
       </el-form-item>
-      <el-form-item label="模式">
-        <el-select v-model="newSubRow[subParent.id].mode">
+      <el-form-item for="sub-material-mode" label="模式">
+        <el-select id="sub-material-mode" v-model="newSubRow[sub_parent.id].mode">
           <el-option :value="0" label="锁定" />
           <el-option :value="1" label="进度" />
         </el-select>
       </el-form-item>
-      <el-form-item label="排序"><el-input-number v-model="newSubRow[subParent.id].sort_order" :min="0" controls-position="right" /></el-form-item>
-      <el-button type="primary" @click="onAddSubRow(subParent)">确认添加</el-button>
+      <el-form-item for="sub-material-sort" label="排序"><el-input-number id="sub-material-sort" v-model="newSubRow[sub_parent.id].sort_order" :min="0" controls-position="right" /></el-form-item>
+      <el-button type="primary" @click="onAddSubRow(sub_parent)">确认添加</el-button>
       <el-button @click="subRowParentId = null">取消</el-button>
     </el-form>
   </el-dialog>
 
-  <!-- 归档文档预览（text/markdown + 贡献占比图）—— 子组件拥有加载/blob 生命周期
-       （ConstructionProgress 已移入 constructing/archived 态的「施工进度」tab-pane） -->
   <SheetArchiveDialog v-model:visible="archiveVisible" :sheet-id="sheetId" />
 </template>
 
 <style scoped>
-/*
- * 树状列（物品名）缩进修复：
- * el-table 把 el-table__indent（缩进）/ 展开图标 / el-table__placeholder（占位）注入该列的 .cell，
- * 紧贴 slot 内容之前。owner 编辑态的 el-input 默认 width:100%，与前面的缩进挤不下同一行 →
- * 输入框换行到 .cell 最左，视觉上"吃掉"了缩进（父子输入框都贴左边，看不出层级）。
- * 非 owner 态是 <span> 文本，内联顺排有缩进 —— 故仅 owner 视角无缩进。
- * 修法：该列 .cell 改 flex 横排，输入框 flex:1 + min-width:0 吃剩余宽度，
- * 缩进/图标/占位各守其位不再被挤掉。仅作用 tree-name-col 列，其它列不受影响。
- */
-:deep(.tree-name-col .cell) {
-  display: flex;
-  align-items: center;
-}
-
-:deep(.tree-name-col .cell .el-input) {
-  flex: 1;
+.sheet-page {
   min-width: 0;
 }
 
-/* 交付进度单元：记数行 + 刻度条两行 */
-.pch-delivery {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
-.pch-delivery__nums {
+.back-link {
   display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  flex-wrap: wrap;
-  font-size: var(--pch-text-xs);
-}
-
-.pch-delivery__sep {
+  align-items: center;
+  min-height: 32px;
+  margin-bottom: 8px;
   color: var(--pch-text-muted);
+  font-size: var(--pch-text-sm);
 }
 
-.sheet-head,
-.material-body {
-  display: grid;
-  gap: 8px;
-  grid-template-columns: minmax(0, 1fr);
+.sheet-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px 24px;
+  padding-bottom: 16px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--pch-hairline);
+}
+
+.sheet-heading {
   min-width: 0;
-  overflow-wrap: anywhere;
 }
 
 .sheet-head h1 {
+  margin: 0;
+  color: var(--pch-text-strong);
+  overflow-wrap: anywhere;
   font-size: 24px;
   font-weight: 600;
-  margin: 0;
+  line-height: 32px;
+}
+
+.sheet-meta,
+.material-state,
+.material-quantity > span,
+.mobile-numbers > span,
+.child-count {
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+}
+
+.sheet-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 4px;
 }
 
 .sheet-actions,
-.manager-entry,
-.material-name {
+.material-toolbar,
+.material-filters,
+.mobile-numbers,
+.material-state {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 8px 12px;
 }
 
 .sheet-actions .el-button + .el-button {
   margin-left: 0;
 }
 
-.project-settings summary,
-.add-material summary {
-  width: fit-content;
-  cursor: pointer;
-  padding: 8px 0;
-  font-size: 14px;
-  font-weight: 500;
+.construction-error {
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-sm);
+}
+
+.joined-status {
+  color: var(--pch-accent);
+  font-size: var(--pch-text-sm);
+}
+
+.material-overview {
+  flex-basis: 100%;
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.material-overview strong {
+  margin-inline-start: 4px;
+  color: var(--pch-text-strong);
+  font-weight: 600;
+}
+
+.material-overview progress {
+  appearance: none;
+  width: min(100%, 320px);
+  height: 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--pch-radius-sm);
+  background: var(--pch-hairline);
+}
+
+.material-overview progress::-webkit-progress-bar { background: var(--pch-hairline); }
+.material-overview progress::-webkit-progress-value { background: var(--pch-accent); }
+.material-overview progress::-moz-progress-bar { background: var(--pch-accent); }
+
+.material-toolbar {
+  margin-bottom: 12px;
+}
+
+.material-toolbar h2 {
+  margin: 0;
+  color: var(--pch-text-strong);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.material-filters .el-input {
+  width: 224px;
+  max-width: 100%;
 }
 
 .add-material {
-  margin-bottom: 12px;
+  margin-inline-start: auto;
+}
+
+.material-name {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--pch-text-strong);
+}
+
+.material-name strong,
+.material-quantity strong,
+.mobile-numbers strong {
+  font-weight: 600;
+}
+
+.sub-material {
+  margin-inline-start: 12px;
+  padding-inline-start: 8px;
+  border-inline-start: 2px solid var(--pch-hairline);
+}
+
+.sub-marker {
+  flex: 0 0 auto;
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+}
+
+.material-expand {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px;
+  border: 1px solid var(--pch-hairline);
+  border-radius: var(--pch-radius-sm);
+  background: var(--pch-bg-raised);
+  color: var(--pch-text);
+  cursor: pointer;
+}
+
+.material-expand:focus-visible {
+  outline: 2px solid var(--pch-accent);
+  outline-offset: 2px;
+}
+
+.material-chevron {
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 2px;
+  border-block-start: 1px solid currentColor;
+  border-inline-end: 1px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.material-chevron.is-expanded {
+  transform: rotate(135deg);
+}
+
+.material-quantity {
+  display: grid;
+  gap: 4px;
+  line-height: 20px;
+}
+.delivery-summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 8px;
+  font-size: var(--pch-text-sm);
+  color: var(--pch-text-muted);
+}
+
+.material-quantity strong,
+.mobile-numbers strong {
+  color: var(--pch-text-strong);
+}
+
+.material-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 0;
+  border-block-start: 1px solid var(--pch-hairline);
+  color: var(--pch-text-muted);
 }
 
 .material-fields {
   display: grid;
-  align-items: end;
-  grid-template-columns: 2fr 2fr 1fr 1fr 1fr auto;
-  gap: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
 }
 
-.material-fields :deep(.el-form-item) {
-  min-width: 0;
-  margin-bottom: 0;
-}
-
-.material-fields :deep(.el-input-number),
-:deep(.el-table .el-input-number) {
+.material-fields :deep(.el-input-number) {
   width: 100%;
+}
+
+.dialog-actions {
+  justify-content: flex-end;
+}
+
+.management-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.management-panel section:not(:first-child),
+.delete-project {
+  padding-top: 12px;
+  border-top: 1px solid var(--pch-hairline);
+}
+
+.management-panel h3 {
+  margin: 0 0 8px;
+  color: var(--pch-text-strong);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.manager-list,
+.contributor-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.manager-form {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.manager-form .el-autocomplete {
+  width: 224px;
+  max-width: 100%;
+}
+
+.manager-suggestion {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
 }
 
 .material-meta {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 8px 16px;
   margin: 0 0 16px;
 }
@@ -782,52 +1007,47 @@ watch(sheetId, () => {
   overflow-wrap: anywhere;
 }
 
-.material-name {
-  justify-content: space-between;
-}
-
-.material-name strong {
-  font-weight: 600;
-}
-
 :deep(.materials-only > .el-tabs__header) {
   display: none;
 }
 
 :deep(.el-table) {
   font-variant-numeric: tabular-nums;
+  --el-table-row-hover-bg-color: var(--pch-bg-raised);
 }
 
-@media (max-width: 1024px) {
-  .material-fields {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 820px) {
-  .material-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
+@media (max-width: 920px) {
   .compact-materials :deep(.cell) {
-    display: flex;
-    align-items: flex-start;
+    display: grid;
+    gap: 8px;
     padding: 4px 8px;
   }
 
-  .material-body {
-    flex: 1;
-  }
-
   .sheet-actions .el-button,
-  .manager-entry .el-button,
-  .material-fields .el-button,
-  summary {
+  .material-expand {
     min-height: 40px;
   }
+}
 
-  .material-body .sheet-actions:empty {
-    display: none;
+@media (max-width: 520px) {
+  .material-toolbar h2,
+  .material-toolbar .material-filters {
+    flex-basis: 100%;
+  }
+
+  .material-filters {
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+
+  .material-filters .el-checkbox {
+    flex-shrink: 0;
+    margin: 0;
+  }
+
+  .material-filters .el-input {
+    flex: 1;
+    min-width: 0;
   }
 }
 </style>

@@ -6,7 +6,7 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_map_sync_account
@@ -18,10 +18,38 @@ from app.schemas.worldmap import (
     ChunkSyncRequest,
     ChunkSyncResponse,
     SyncManifestResponse,
+    SyncServer,
+    SyncServerDirectory,
+    SyncServerEndpoint,
     normalize_dimension_key,
 )
 
 router = APIRouter()
+
+
+@router.get(
+    "/sync/servers",
+    response_model=SyncServerDirectory,
+    summary="获取允许同步的游戏入口（客户端本地匹配）",
+)
+async def get_sync_servers(
+    response: Response,
+    _account: WebAccount = Depends(get_map_sync_account),
+    session: AsyncSession = Depends(get_session),
+) -> SyncServerDirectory:
+    response.headers["Cache-Control"] = "private, no-store"
+    directory = await worldmap_repo.get_server_directory(session)
+    servers = []
+    for server in directory.servers:
+        if not server.enabled:
+            continue
+        endpoints = [
+            SyncServerEndpoint(host=entry.host, port=entry.port)
+            for entry in server.endpoints if not entry.shared_proxy
+        ]
+        if endpoints:
+            servers.append(SyncServer(map_id=server.map_id, kind=server.kind, endpoints=endpoints))
+    return SyncServerDirectory(revision=directory.revision, ttl_seconds=300, servers=servers)
 
 
 @router.post(
@@ -68,6 +96,8 @@ async def get_sync_manifest(
     dimension_key: str = Query(default="minecraft:overworld"),
     since_rev: int = Query(default=0, ge=0),
     waypoint_snapshot: bool = Query(default=False),
+    include_waypoints: bool = Query(default=True, description="是否查询标点，关闭时忽略标点快照请求"),
+    include_tiles: bool = Query(default=True, description="是否查询瓦片索引"),
     account: WebAccount = Depends(get_map_sync_account),
     session: AsyncSession = Depends(get_session),
 ) -> SyncManifestResponse:
@@ -76,24 +106,31 @@ async def get_sync_manifest(
     except ValueError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
-    head_rev, tiles = await worldmap_repo.list_tiles(
-        session, norm_dim, z=0, since_rev=since_rev
-    )
-    waypoints = await worldmap_repo.list_waypoints(
-        session,
-        viewer_account_id=account.id,
-        viewer_role=account.role,
-        dimension_key=norm_dim,
-        visibility="all",
-        since_rev=0 if waypoint_snapshot else since_rev,
-        include_deleted=not waypoint_snapshot,
-    )
+    if include_tiles:
+        head_rev, tiles = await worldmap_repo.list_tiles(
+            session, norm_dim, z=0, since_rev=since_rev
+        )
+    else:
+        dimension = await worldmap_repo.get_dimension_by_key(session, norm_dim)
+        head_rev = dimension.head_revision if dimension else 0
+        tiles = []
+    waypoints = []
+    if include_waypoints:
+        waypoints = await worldmap_repo.list_waypoints(
+            session,
+            viewer_account_id=account.id,
+            viewer_role=account.role,
+            dimension_key=norm_dim,
+            visibility="all",
+            since_rev=0 if waypoint_snapshot else since_rev,
+            include_deleted=not waypoint_snapshot,
+        )
     settings = await worldmap_repo.get_settings_snapshot(session)
     return SyncManifestResponse(
         dimension_key=norm_dim,
         head_revision=head_rev,
         changed_tiles=tiles,
         changed_waypoints=waypoints,
-        waypoint_snapshot=waypoint_snapshot,
+        waypoint_snapshot=include_waypoints and waypoint_snapshot,
         waypoint_writes_enabled=settings.sync_enabled,
     )

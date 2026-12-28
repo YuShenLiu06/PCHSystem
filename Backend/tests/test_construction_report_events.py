@@ -293,6 +293,7 @@ async def test_me_report_events_endpoint(client):
     assert item["sheet_id"] == sid
     assert item["sheet_title"] == "塔楼"
     assert item["registry_id"] == "minecraft:stone"
+    assert item["item_name"] == "石头"
     assert item["net_delta"] == 2
 
 
