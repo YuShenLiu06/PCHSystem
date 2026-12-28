@@ -153,6 +153,7 @@ class ReportEventItem(BaseModel):
     sheet_id: int | None = None
     sheet_title: str | None = None
     registry_id: str | None = None
+    item_name: str | None = Field(default=None, description="方块中文名，未翻译时返回注册名")
     action: Literal["accepted", "skipped"]
     reason: str
     net_delta: int | None = None

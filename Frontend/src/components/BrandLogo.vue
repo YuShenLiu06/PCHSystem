@@ -1,6 +1,6 @@
 <script setup lang="ts">
-// 品牌徽标：wiki 仓同源资产（PCHSystem-wiki/src/assets/logo{,-dark}.svg）。
-// 两版同构 viewBox 0 0 210 40，仅色值不同 → 按当前外观选图。
+// 延用 Wiki 草方块标识，缩减小尺寸下的细节。
+// 两版同构 viewBox 0 0 176 40，仅色值不同 → 按当前外观选图。
 import { computed } from 'vue'
 import { useTheme } from '../composables/useTheme'
 import logoLight from '../assets/logo.svg'
@@ -10,8 +10,8 @@ const props = withDefaults(defineProps<{ height?: number }>(), { height: 28 })
 
 const { appearance } = useTheme()
 const src = computed(() => (appearance.value === 'light' ? logoLight : logoDark))
-// SVG 原比例 210:40，按高度算宽避免加载时布局跳动（CLS）
-const width = computed(() => Math.round((props.height * 210) / 40))
+// SVG 原比例 176:40，按高度算宽避免加载时布局跳动（CLS）
+const width = computed(() => Math.round((props.height * 176) / 40))
 </script>
 
 <template>
@@ -32,8 +32,6 @@ const width = computed(() => Math.round((props.height * 210) / 40))
 <style scoped>
 .pch-logo {
   display: block;
-  /* 像素徽标放大时保持硬边（isometric 方块不做插值模糊） */
-  image-rendering: -webkit-optimize-contrast;
   user-select: none;
 }
 </style>

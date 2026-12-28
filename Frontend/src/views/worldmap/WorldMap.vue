@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { isAxiosError } from 'axios'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -52,12 +52,24 @@ const isAdmin = computed(
 )
 
 const loading = ref(false)
+const loadingDimension = ref(false)
+const mapLoadFailed = ref(false)
 const overview = ref<WorldsOverview | null>(null)
 const currentDim = ref('minecraft:overworld')
 const tilesByZoom = ref<Record<number, TileEntry[]>>({})
 const chunkMetaMap = ref<Map<string, ChunkAttribution>>(new Map())
-const waypoints = ref<WaypointItem[]>([])
-const versions = ref<TileVersionEntry[]>([])
+const {
+  items: waypoints,
+  status: waypointStatus,
+  load: loadWaypointsForDimension,
+  reset: resetWaypoints,
+} = useDimensionList((dimension) => listWaypoints({ dimension_key: dimension, visibility: 'all' }))
+const {
+  items: versions,
+  status: versionStatus,
+  load: loadVersionsForDimension,
+  reset: resetVersions,
+} = useDimensionList((dimension) => listTileVersions(dimension, { z: 0, limit: 50 }))
 const recentRuns = ref<RenderRunBrief[]>([])
 
 const MOBILE_MEDIA_QUERY = '(max-width: 820px)'
@@ -69,8 +81,20 @@ const isMobile = ref(
 let mobileMediaQueryList: MediaQueryList | null = null
 
 const sidebarTab = ref<'waypoints' | 'versions'>('waypoints')
-const showSidebar = ref(!isMobile.value)
-const mobileToolsOpen = ref(false)
+const showSidebar = ref(false)
+const toolsOpen = ref(false)
+const toolsTrigger = ref<HTMLButtonElement | null>(null)
+const sidebarTrigger = ref<HTMLButtonElement | null>(null)
+const sidebarClose = ref<HTMLButtonElement | null>(null)
+const mapCanvas = ref<InstanceType<typeof MapCanvas> | null>(null)
+const waypointAppearanceOpen = ref(false)
+const waypointFilters = [
+  { key: 'all', label: '全部' },
+  { key: 'public', label: '公共' },
+  { key: 'personal', label: '个人' },
+  { key: 'shared', label: '共享' },
+  { key: 'subscribed', label: '已订阅' },
+] as const
 const showChunkGrid = ref(true)
 const pickCoordMode = ref(false)
 const visibilityFilter = ref<'all' | 'subscribed' | WaypointVisibility>('all')
@@ -89,6 +113,8 @@ const lastViewport = ref<{
 } | null>(null)
 // 同维度刷新只让旧索引失效，继续展现已有图像直到新索引到达。
 const loadedZoomLevels = new Set<PyramidZoom>()
+const failedZoomLevels = reactive(new Set<PyramidZoom>())
+let dimensionRequest = 0
 let indexGeneration = 0
 let overviewRequest = 0
 
@@ -243,6 +269,16 @@ const scheduleText = computed(() => {
   return `每 ${info.settings.refresh_interval_seconds} 秒更新${next}`
 })
 
+const hasWaypointFilter = computed(() => !!searchQuery.value.trim() || visibilityFilter.value !== 'all')
+const mapDataUnavailable = computed(() =>
+  mapLoadFailed.value || failedZoomLevels.has(selectPyramidZoom(camera.value.pxPerBlock)),
+)
+
+function clearWaypointFilters(): void {
+  searchQuery.value = ''
+  visibilityFilter.value = 'all'
+}
+
 const visibleWaypoints = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   return waypoints.value.filter((w) => {
@@ -258,19 +294,39 @@ const visibleWaypoints = computed(() => {
   })
 })
 
-const waypointCounts = computed(() => {
-  let pub = 0
-  let priv = 0
-  let shared = 0
-  let subscribed = 0
-  for (const w of waypoints.value) {
-    if (w.visibility === 'public') pub++
-    else if (w.visibility === 'personal') priv++
-    else shared++
-    if (w.is_subscribed) subscribed++
+async function toggleSidebar(): Promise<void> {
+  if (showSidebar.value) {
+    closeSidebar()
+    return
   }
-  return { all: waypoints.value.length, public: pub, personal: priv, shared, subscribed }
-})
+  toolsOpen.value = false
+  showSidebar.value = true
+  await nextTick()
+  sidebarClose.value?.focus()
+}
+
+function closeSidebar(): void {
+  showSidebar.value = false
+  void nextTick(() => sidebarTrigger.value?.focus())
+}
+
+function closeTools(restoreFocus = false): void {
+  toolsOpen.value = false
+  if (restoreFocus) toolsTrigger.value?.focus()
+}
+
+function togglePickMode(): void {
+  closeTools()
+  pickCoordMode.value = !pickCoordMode.value
+  if (pickCoordMode.value) mapCanvas.value?.focusMap()
+}
+
+function handleEscape(event: KeyboardEvent): void {
+  if (event.defaultPrevented || wpDialogOpen.value || settingsDialogOpen.value) return
+  if (toolsOpen.value) closeTools(true)
+  else if (pickCoordMode.value) pickCoordMode.value = false
+  else if (showSidebar.value) closeSidebar()
+}
 
 function zoomBy(factor: number): void {
   camera.value = {
@@ -304,14 +360,19 @@ async function ensureZoomLevelIndexed(dimKey: string, z: PyramidZoom): Promise<v
     const res = await listWorldTiles(dimKey, z)
     if (generation !== indexGeneration || dimKey !== currentDim.value) return
     tilesByZoom.value = { ...tilesByZoom.value, [z]: res.tiles }
+    failedZoomLevels.delete(z)
   } catch {
-    if (generation === indexGeneration) loadedZoomLevels.delete(z)
+    if (generation === indexGeneration) {
+      loadedZoomLevels.delete(z)
+      failedZoomLevels.add(z)
+    }
   }
 }
 
 async function loadTilesForDimension(dimKey: string, manual = false): Promise<void> {
   indexGeneration++
   loadedZoomLevels.clear()
+  failedZoomLevels.clear()
   const activeZ = selectPyramidZoom(camera.value.pxPerBlock)
   const requests = [ensureZoomLevelIndexed(dimKey, activeZ)]
   // z-2 到 z-4 在收尾时统一生成。用户在远景点刷新时，可用每批已提交的 z-1 补图。
@@ -319,15 +380,33 @@ async function loadTilesForDimension(dimKey: string, manual = false): Promise<vo
   await Promise.all(requests)
 }
 
-async function loadWaypointsForDimension(dimKey: string): Promise<void> {
-  const points = await listWaypoints({ dimension_key: dimKey, visibility: 'all' })
-  if (currentDim.value === dimKey) waypoints.value = points
-}
+function useDimensionList<T>(fetchList: (dimension: string) => Promise<T[]>) {
+  const items = shallowRef<T[]>([])
+  const status = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  let latestRequest = 0
 
-async function loadVersionsForDimension(dimKey: string): Promise<void> {
-  const generation = indexGeneration
-  const items = await listTileVersions(dimKey, { z: 0, limit: 50 })
-  if (generation === indexGeneration && dimKey === currentDim.value) versions.value = items
+  async function load(dimension: string): Promise<boolean> {
+    const request = ++latestRequest
+    status.value = 'loading'
+    try {
+      const result = await fetchList(dimension)
+      if (request !== latestRequest || dimension !== currentDim.value) return false
+      items.value = result
+      status.value = 'ready'
+      return true
+    } catch {
+      if (request === latestRequest && dimension === currentDim.value) status.value = 'error'
+      return false
+    }
+  }
+
+  function reset(): void {
+    latestRequest++
+    items.value = []
+    status.value = 'idle'
+  }
+
+  return { items, status, load, reset }
 }
 
 async function loadViewportChunks(): Promise<void> {
@@ -363,6 +442,7 @@ function loadAll(manual = false): Promise<void> {
 async function loadMap(manual: boolean): Promise<void> {
   const request = ++overviewRequest
   loading.value = true
+  mapLoadFailed.value = false
   try {
     const ov = await getWorldsOverview()
     if (request !== overviewRequest) return
@@ -382,7 +462,10 @@ async function loadMap(manual: boolean): Promise<void> {
     ])
     if (request === overviewRequest) await loadViewportChunks()
   } catch {
-    if (request === overviewRequest) ElMessage.error('加载全服地图数据失败')
+    if (request === overviewRequest) {
+      mapLoadFailed.value = true
+      if (overview.value) ElMessage.error('部分地图数据加载失败')
+    }
   } finally {
     if (request === overviewRequest) loading.value = false
   }
@@ -411,6 +494,7 @@ function onViewportChange(bounds: {
 function openCreateWaypoint(coord?: { x: number; z: number }): void {
   editingWaypoint.value = null
   waypointConflict.value = false
+  waypointAppearanceOpen.value = false
   refreshWaypointHeight.value = false
   wpForm.name = ''
   const filter = visibilityFilter.value
@@ -427,6 +511,7 @@ function openCreateWaypoint(coord?: { x: number; z: number }): void {
 function openEditWaypoint(wp: WaypointItem): void {
   editingWaypoint.value = wp
   waypointConflict.value = false
+  waypointAppearanceOpen.value = false
   refreshWaypointHeight.value = false
   wpForm.name = wp.name
   wpForm.visibility = wp.visibility
@@ -445,9 +530,9 @@ function saveConflictAsPersonal(): void {
 }
 
 async function refreshWaypointsAfterConflict(): Promise<void> {
-  await loadWaypointsForDimension(currentDim.value).catch(() => {
+  if (!(await loadWaypointsForDimension(currentDim.value))) {
     ElMessage.warning('暂时无法加载云端最新版')
-  })
+  }
 }
 
 function waypointLocation(dim: string, x: number, y: number | null, z: number): string {
@@ -587,9 +672,7 @@ function flyToWaypoint(wp: WaypointItem): void {
     centerZ: wp.z + 0.5,
     pxPerBlock: Math.max(camera.value.pxPerBlock, 2.5),
   }
-  if (isMobile.value) {
-    showSidebar.value = false
-  }
+  if (isMobile.value && showSidebar.value) closeSidebar()
 }
 
 function previewTileVersion(ver: TileVersionEntry): void {
@@ -626,9 +709,7 @@ function previewTileVersion(ver: TileVersionEntry): void {
     centerZ,
     pxPerBlock: Math.max(camera.value.pxPerBlock, 2.2),
   }
-  if (isMobile.value) {
-    showSidebar.value = false
-  }
+  if (isMobile.value && showSidebar.value) closeSidebar()
 }
 
 async function handleRollback(ver: TileVersionEntry): Promise<void> {
@@ -835,25 +916,33 @@ async function runManualRender(): Promise<void> {
   }
 }
 
-watch(currentDim, async () => {
+watch(currentDim, async (dimension) => {
+  const request = ++dimensionRequest
+  loadingDimension.value = true
   camera.value = { centerX: 0, centerZ: 0, pxPerBlock: 2 }
   previewVersion.value = null
   tilesByZoom.value = {}
   chunkMetaMap.value = new Map()
   lastViewport.value = null
-  await Promise.all([
-    loadTilesForDimension(currentDim.value),
-    loadWaypointsForDimension(currentDim.value),
-    loadVersionsForDimension(currentDim.value),
-  ])
+  resetWaypoints()
+  resetVersions()
+  mapLoadFailed.value = false
+  try {
+    await Promise.all([
+      loadTilesForDimension(dimension),
+      loadWaypointsForDimension(dimension),
+      loadVersionsForDimension(dimension),
+    ])
+  } catch {
+    if (request === dimensionRequest) mapLoadFailed.value = true
+  } finally {
+    if (request === dimensionRequest) loadingDimension.value = false
+  }
 })
 
 function onViewportMediaChange(e: MediaQueryListEvent): void {
   isMobile.value = e.matches
-  mobileToolsOpen.value = false
-  if (e.matches) {
-    showSidebar.value = false
-  }
+  if (e.matches && showSidebar.value) closeSidebar()
 }
 
 onMounted(() => {
@@ -869,103 +958,136 @@ onMounted(() => {
 onBeforeUnmount(() => {
   endSettingsSession()
   overviewRequest++
+  dimensionRequest++
   indexGeneration++
+  resetWaypoints()
+  resetVersions()
   mobileMediaQueryList?.removeEventListener('change', onViewportMediaChange)
   stopRenderPoll()
 })
 </script>
 
 <template>
-  <div class="wm-page" data-testid="worldmap-page">
-    <!-- 顶部紧凑工具条 -->
-    <header class="wm-topbar">
-      <div class="wm-topbar__group">
-        <div class="wm-dim-tabs" role="group" aria-label="维度切换">
-          <button
-            v-for="dim in overview?.dimensions ?? []"
-            :key="dim.dimension_key"
-            type="button"
-            class="wm-dim-btn"
-            :class="{ 'is-active': dim.dimension_key === currentDim }"
-            :aria-pressed="dim.dimension_key === currentDim"
-            @click="currentDim = dim.dimension_key"
-          >
-            {{ dim.display_name }}
-          </button>
-        </div>
-
-        <details v-if="currentDimSummary" class="wm-details">
-          <summary>已点亮 {{ currentDimSummary.lit_chunk_count }} 区块 · 地图信息</summary>
-          <div>
-            {{ currentDimSummary.tile_count_z0 }} 瓦片 · 版本 {{ currentDimSummary.head_revision }}
-            · {{ scheduleText }}
-          </div>
-        </details>
-      </div>
+  <div class="wm-page" data-testid="worldmap-page" @keydown.esc="handleEscape">
+    <header class="wm-topbar" :inert="isMobile && showSidebar">
+      <select
+        v-model="currentDim"
+        class="wm-dimension"
+        aria-label="地图维度"
+        data-testid="worldmap-dimension"
+        :disabled="!overview?.dimensions.length"
+        @change="closeTools()"
+      >
+        <option v-if="!overview?.dimensions.length" :value="currentDim">全服地图</option>
+        <option v-for="dim in overview?.dimensions" :key="dim.dimension_key" :value="dim.dimension_key">
+          {{ dim.display_name }}
+        </option>
+      </select>
 
       <div class="wm-topbar__actions">
-        <div
-          v-if="renderProgress && renderProgress.running"
-          class="wm-render-progress-pill"
-          :title="renderPhaseLabel"
+        <button
+          type="button"
+          class="wm-control"
+          :class="{ 'is-active': pickCoordMode }"
+          :aria-pressed="pickCoordMode"
+          data-testid="btn-pick-coord"
+          @click="togglePickMode"
         >
-          <span class="wm-render-progress-pill__label">{{ renderPhaseLabel }}</span>
-          <el-progress
-            :percentage="renderProgressPercent"
-            :stroke-width="6"
-            :show-text="false"
-            style="width: 96px"
-          />
+          {{ pickCoordMode ? '取消选点' : '选点' }}
+        </button>
+        <button
+          ref="sidebarTrigger"
+          type="button"
+          class="wm-control"
+          :class="{ 'is-active': showSidebar }"
+          :aria-expanded="showSidebar"
+          aria-controls="worldmap-sidebar"
+          data-testid="btn-sidebar"
+          @click="toggleSidebar"
+        >
+          标点与版本
+        </button>
+        <div class="wm-tools">
+          <button
+            ref="toolsTrigger"
+            type="button"
+            class="wm-control"
+            :class="{ 'is-active': toolsOpen }"
+            aria-label="地图工具"
+            :aria-expanded="toolsOpen"
+            aria-controls="worldmap-tools"
+            data-testid="btn-map-tools"
+            @click="toolsOpen = !toolsOpen"
+          >
+            工具
+          </button>
+          <div
+            v-if="toolsOpen"
+            id="worldmap-tools"
+            class="wm-tools__panel"
+            data-testid="worldmap-tools"
+          >
+            <div v-if="currentDimSummary" class="wm-tools__meta">
+              <strong>{{ currentDimSummary.lit_chunk_count }} 个已点亮区块</strong>
+              <span>{{ currentDimSummary.tile_count_z0 }} 张瓦片 · 版本 {{ currentDimSummary.head_revision }}</span>
+              <span>{{ scheduleText }}</span>
+            </div>
+            <button
+              type="button"
+              class="wm-tool-item"
+              :aria-pressed="showChunkGrid"
+              data-testid="btn-grid"
+              @click="showChunkGrid = !showChunkGrid"
+            >
+              <span>区块网格</span><span class="wm-muted">{{ showChunkGrid ? '已显示' : '已隐藏' }}</span>
+            </button>
+            <button
+              type="button"
+              class="wm-tool-item"
+              :disabled="loading"
+              data-testid="btn-refresh"
+              @click="closeTools(true); loadAll(true)"
+            >
+              刷新地图
+            </button>
+            <template v-if="isAdmin">
+              <button
+                type="button"
+                class="wm-tool-item"
+                :disabled="renderingNow"
+                data-testid="btn-render-now"
+                @click="closeTools(true); runManualRender()"
+              >
+                {{ renderingNow ? '正在渲染…' : `渲染${dimensionName(currentDim)}` }}
+              </button>
+              <button
+                type="button"
+                class="wm-tool-item"
+                data-testid="btn-map-settings"
+                @click="closeTools(true); openSettingsDialog()"
+              >
+                地图设置
+              </button>
+            </template>
+          </div>
         </div>
-        <el-button
-          size="small"
-          :type="pickCoordMode ? 'primary' : 'default'"
-          @click="pickCoordMode = !pickCoordMode"
-        >
-          {{ pickCoordMode ? '取消选点' : '地图选点建标' }}
-        </el-button>
-        <el-button size="small" @click="showChunkGrid = !showChunkGrid">
-          {{ showChunkGrid ? '隐藏网格' : '显示网格' }}
-        </el-button>
-        <el-button size="small" @click="centerCameraOnDimension(currentDimSummary)">
-          居中
-        </el-button>
-        <el-button size="small" :loading="loading" data-testid="btn-refresh" @click="loadAll(true)">刷新</el-button>
-        <el-button
-          v-if="isAdmin"
-          size="small"
-          :loading="renderingNow"
-          data-testid="btn-render-now"
-          @click="runManualRender"
-        >
-          渲染{{ dimensionName(currentDim) }}
-        </el-button>
-        <el-button v-if="isAdmin" size="small" @click="openSettingsDialog">
-          定时与设置
-        </el-button>
-        <el-button size="small" @click="showSidebar = !showSidebar">
-          {{ showSidebar ? '收起侧栏' : '标点/版本' }}
-        </el-button>
       </div>
     </header>
 
-    <!-- 历史版本预览提醒条 -->
-    <div v-if="previewVersion" class="wm-preview-bar" data-testid="version-preview-banner">
+    <div v-if="previewVersion" class="wm-preview-bar" :inert="isMobile && showSidebar" data-testid="version-preview-banner">
       <span>
-        正在预览历史版本：瓦片 ({{ previewVersion.tx }}, {{ previewVersion.ty }})
+        历史预览 · 瓦片（{{ previewVersion.tx }}，{{ previewVersion.ty }}）
         <strong>v{{ previewVersion.version_no }}</strong>
-        （{{ triggerReasonLabel(previewVersion.trigger_reason) }} ·
-        {{ formatMapTime(previewVersion.source_timestamp) }}）
+        · {{ triggerReasonLabel(previewVersion.trigger_reason) }}
+        · {{ formatMapTime(previewVersion.source_timestamp) }}
       </span>
-      <el-button size="small" type="primary" @click="previewVersion = null">
-        退出预览（看最新版）
-      </el-button>
+      <el-button size="small" @click="previewVersion = null">退出预览</el-button>
     </div>
 
-    <!-- 主工作区：画布 + 悬浮控图控件 + 侧栏（移动端为底部抽屉） -->
     <div class="wm-body">
-      <div class="wm-stage">
+      <div class="wm-stage" :inert="isMobile && showSidebar">
         <MapCanvas
+          ref="mapCanvas"
           v-model:camera="camera"
           :dimension-key="currentDim"
           :tiles-by-zoom="tilesByZoom"
@@ -979,38 +1101,25 @@ onBeforeUnmount(() => {
           @select-waypoint="flyToWaypoint"
         />
 
-        <!-- 移动端顶部悬浮：维度切换与渲染进度（不占独立工具条高度） -->
-        <div class="wm-mobile-top" data-testid="worldmap-mobile-top">
-          <div
-            v-if="(overview?.dimensions.length ?? 0) > 0"
-            class="wm-dim-tabs wm-dim-tabs--floating"
-            role="group"
-            aria-label="维度切换"
-          >
-            <button
-              v-for="dim in overview?.dimensions ?? []"
-              :key="dim.dimension_key"
-              type="button"
-              class="wm-dim-btn"
-              :class="{ 'is-active': dim.dimension_key === currentDim }"
-              :aria-pressed="dim.dimension_key === currentDim"
-              @click="currentDim = dim.dimension_key"
-            >
-              {{ dim.display_name }}
-            </button>
-          </div>
-
-          <div
-            v-if="renderProgress && renderProgress.running"
-            class="wm-render-progress-pill wm-render-progress-pill--floating"
-            :title="renderPhaseLabel"
-          >
-            <span class="wm-render-progress-pill__label">{{ renderProgressPercent }}%</span>
-          </div>
+        <div v-if="mapDataUnavailable" class="wm-map-status" role="status">
+          {{ overview ? '部分地图数据加载失败' : '地图加载失败' }}
+          <button type="button" class="wm-control" @click="loadAll(true)">重试</button>
+        </div>
+        <div v-else-if="loading || loadingDimension || renderProgress?.running" class="wm-map-status" role="status">
+          {{ loading || loadingDimension ? (overview ? '正在更新地图…' : '正在加载地图…') : `${renderPhaseLabel} · ${renderProgressPercent}%` }}
+        </div>
+        <div v-else-if="overview && !currentDimSummary" class="wm-map-status" role="status">
+          暂无可用维度
+        </div>
+        <div v-else-if="currentDimSummary?.lit_chunk_count === 0" class="wm-map-status" role="status">
+          这个维度还没有点亮区块
+        </div>
+        <div v-else-if="!showSidebar && hasWaypointFilter" class="wm-map-status">
+          标点已筛选
+          <button type="button" class="wm-control" @click="clearWaypointFilters">清除</button>
         </div>
 
-        <!-- 画布右侧悬浮控制条：放大/缩小（全端可用）+ 移动端快捷操作与更多工具 -->
-        <div class="wm-map-controls" data-testid="worldmap-zoom-controls">
+        <div class="wm-map-controls" data-testid="worldmap-zoom-controls" role="group" aria-label="调整地图视角">
           <div class="wm-fab-group">
             <button
               type="button"
@@ -1019,9 +1128,7 @@ onBeforeUnmount(() => {
               title="放大"
               data-testid="btn-zoom-in"
               @click="zoomBy(1.4)"
-            >
-              +
-            </button>
+            >+</button>
             <button
               type="button"
               class="wm-fab"
@@ -1029,145 +1136,35 @@ onBeforeUnmount(() => {
               title="缩小"
               data-testid="btn-zoom-out"
               @click="zoomBy(1 / 1.4)"
-            >
-              −
-            </button>
+            >−</button>
           </div>
-
-          <div class="wm-fab-group wm-fab-group--mobile-only">
-            <button
-              type="button"
-              class="wm-fab"
-              aria-label="居中到地图中心"
-              title="居中"
-              data-testid="btn-mobile-center"
-              @click="centerCameraOnDimension(currentDimSummary)"
-            >
-              ◎
-            </button>
-            <button
-              type="button"
-              class="wm-fab"
-              :class="{ 'is-active': pickCoordMode }"
-              aria-label="地图选点建标"
-              :aria-pressed="pickCoordMode"
-              title="地图选点建标"
-              data-testid="btn-mobile-pick"
-              @click="pickCoordMode = !pickCoordMode"
-            >
-              ⊕
-            </button>
-            <button
-              type="button"
-              class="wm-fab"
-              :class="{ 'is-active': mobileToolsOpen }"
-              aria-label="更多地图工具"
-              :aria-expanded="mobileToolsOpen"
-              title="更多工具"
-              data-testid="btn-mobile-more"
-              @click="mobileToolsOpen = !mobileToolsOpen"
-            >
-              ⋯
-            </button>
-          </div>
+          <button
+            type="button"
+            class="wm-control wm-center"
+            aria-label="居中到已探索区域"
+            data-testid="btn-center-map"
+            @click="centerCameraOnDimension(currentDimSummary)"
+          >居中</button>
         </div>
-
-        <!-- 移动端「更多工具」悬浮菜单（保留网格、刷新、状态与管理员功能） -->
-        <div
-          v-if="mobileToolsOpen"
-          class="wm-mobile-tools-backdrop"
-          @click="mobileToolsOpen = false"
-        />
-        <div
-          v-if="mobileToolsOpen"
-          class="wm-mobile-tools-menu"
-          data-testid="worldmap-mobile-tools"
-        >
-          <div v-if="currentDimSummary" class="wm-mobile-tools__meta">
-            <span>
-              已点亮 <strong>{{ currentDimSummary.lit_chunk_count }}</strong> 区块 ·
-              <strong>{{ currentDimSummary.tile_count_z0 }}</strong> 瓦片
-            </span>
-            <span class="wm-mono">版本 {{ currentDimSummary.head_revision }}</span>
-          </div>
-          <div v-if="overview" class="wm-mobile-tools__sub">{{ scheduleText }}</div>
-
-          <div class="wm-mobile-tools__list">
-            <button
-              type="button"
-              class="wm-mobile-tool-item"
-              data-testid="btn-mobile-grid"
-              @click="showChunkGrid = !showChunkGrid; mobileToolsOpen = false"
-            >
-              <span>{{ showChunkGrid ? '隐藏区块网格' : '显示区块网格' }}</span>
-              <span class="wm-mobile-tool-item__state">{{ showChunkGrid ? '开' : '关' }}</span>
-            </button>
-            <button
-              type="button"
-              class="wm-mobile-tool-item"
-              :disabled="loading"
-              data-testid="btn-mobile-refresh"
-              @click="mobileToolsOpen = false; loadAll(true)"
-            >
-              <span>{{ loading ? '正在刷新…' : '刷新地图数据' }}</span>
-            </button>
-            <button
-              v-if="isAdmin"
-              type="button"
-              class="wm-mobile-tool-item"
-              :disabled="renderingNow"
-              data-testid="btn-mobile-render-now"
-              @click="mobileToolsOpen = false; runManualRender()"
-            >
-              <span>{{ renderingNow ? '后台渲染中…' : `渲染${dimensionName(currentDim)}` }}</span>
-            </button>
-            <button
-              v-if="isAdmin"
-              type="button"
-              class="wm-mobile-tool-item"
-              data-testid="btn-mobile-settings"
-              @click="mobileToolsOpen = false; openSettingsDialog()"
-            >
-              <span>定时与渲染设置</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- 移动端右下角悬浮按钮：展开标点/版本底部抽屉 -->
-        <button
-          v-if="!showSidebar"
-          type="button"
-          class="wm-mobile-sheet-trigger"
-          data-testid="btn-mobile-sidebar"
-          @click="showSidebar = true; mobileToolsOpen = false"
-        >
-          <span>标点 {{ waypointCounts.all }}</span>
-          <span class="wm-mobile-sheet-trigger__sep">·</span>
-          <span>版本 {{ versions.length }}</span>
-        </button>
       </div>
 
+      <div v-if="toolsOpen" class="wm-tools-backdrop" aria-hidden="true" @click="closeTools(true)" />
       <div
         v-if="showSidebar && isMobile"
         class="wm-sheet-backdrop"
         data-testid="worldmap-sheet-backdrop"
-        @click="showSidebar = false"
+        aria-hidden="true"
+        @click="closeSidebar"
       />
 
-      <aside v-if="showSidebar" class="wm-sidebar" data-testid="worldmap-sidebar">
-        <div class="wm-sidebar__sheet-bar">
-          <span class="wm-sidebar__grabber" aria-hidden="true" />
-          <button
-            type="button"
-            class="wm-sidebar__close"
-            aria-label="收起面板"
-            data-testid="btn-close-sidebar"
-            @click="showSidebar = false"
-          >
-            收起
-          </button>
-        </div>
-        <div class="wm-sidebar__tabs">
+      <aside
+        v-if="showSidebar"
+        id="worldmap-sidebar"
+        class="wm-sidebar"
+        aria-label="标点与版本"
+        data-testid="worldmap-sidebar"
+      >
+        <div class="wm-sidebar__tabs" role="group" aria-label="面板内容">
           <button
             type="button"
             class="wm-stab"
@@ -1176,7 +1173,7 @@ onBeforeUnmount(() => {
             :aria-pressed="sidebarTab === 'waypoints'"
             @click="sidebarTab = 'waypoints'"
           >
-            标点 ({{ waypointCounts.all }})
+            标点 <span v-if="waypointStatus === 'ready' || waypoints.length">{{ waypoints.length }}</span>
           </button>
           <button
             type="button"
@@ -1186,61 +1183,38 @@ onBeforeUnmount(() => {
             :aria-pressed="sidebarTab === 'versions'"
             @click="sidebarTab = 'versions'"
           >
-            版本管理 ({{ versions.length }})
+            版本 <span v-if="versionStatus === 'ready' || versions.length">{{ versions.length }}</span>
           </button>
+          <button
+            ref="sidebarClose"
+            type="button"
+            class="wm-control wm-sidebar__close"
+            aria-label="收起标点与版本"
+            data-testid="btn-close-sidebar"
+            @click="closeSidebar"
+          >收起</button>
+        </div>
+
+        <div v-if="isMobile && mapDataUnavailable" class="wm-sidebar__map-status" role="status">
+          <span>{{ overview ? '地图更新失败' : '地图加载失败' }}</span>
+          <button type="button" class="wm-link-btn" @click="loadAll(true)">重试地图</button>
         </div>
 
         <!-- 标点管理面板 -->
         <div v-if="sidebarTab === 'waypoints'" class="wm-sidebar__content">
           <div class="wm-wp-controls">
-            <div class="wm-filter-row">
+            <div class="wm-filter-row" role="group" aria-label="按可见范围筛选标点">
               <button
+                v-for="filter in waypointFilters"
+                :key="filter.key"
                 type="button"
                 class="wm-chip"
-                :class="{ 'is-active': visibilityFilter === 'all' }"
-                :aria-pressed="visibilityFilter === 'all'"
-                @click="visibilityFilter = 'all'"
+                :class="{ 'is-active': visibilityFilter === filter.key }"
+                :aria-pressed="visibilityFilter === filter.key"
+                :data-testid="`filter-${filter.key}`"
+                @click="visibilityFilter = filter.key"
               >
-                全部 {{ waypointCounts.all }}
-              </button>
-              <button
-                type="button"
-                class="wm-chip wm-chip--public"
-                :class="{ 'is-active': visibilityFilter === 'public' }"
-                data-testid="filter-public"
-                :aria-pressed="visibilityFilter === 'public'"
-                @click="visibilityFilter = 'public'"
-              >
-                公共 {{ waypointCounts.public }}
-              </button>
-              <button
-                type="button"
-                class="wm-chip wm-chip--personal"
-                :class="{ 'is-active': visibilityFilter === 'personal' }"
-                data-testid="filter-personal"
-                :aria-pressed="visibilityFilter === 'personal'"
-                @click="visibilityFilter = 'personal'"
-              >
-                个人 {{ waypointCounts.personal }}
-              </button>
-              <button
-                type="button"
-                class="wm-chip"
-                :class="{ 'is-active': visibilityFilter === 'shared' }"
-                :aria-pressed="visibilityFilter === 'shared'"
-                @click="visibilityFilter = 'shared'"
-              >
-                共享 {{ waypointCounts.shared }}
-              </button>
-              <button
-                type="button"
-                class="wm-chip"
-                :class="{ 'is-active': visibilityFilter === 'subscribed' }"
-                data-testid="filter-subscribed"
-                :aria-pressed="visibilityFilter === 'subscribed'"
-                @click="visibilityFilter = 'subscribed'"
-              >
-                已订阅 {{ waypointCounts.subscribed }}
+                {{ filter.label }}
               </button>
             </div>
             <div class="wm-search-row">
@@ -1248,7 +1222,7 @@ onBeforeUnmount(() => {
                 v-model="searchQuery"
                 size="small"
                 aria-label="按标点名称、作者或备注搜索"
-                placeholder="搜索标点或作者"
+                placeholder="搜索名称、作者或备注"
                 clearable
               />
               <el-button
@@ -1257,21 +1231,37 @@ onBeforeUnmount(() => {
                 data-testid="btn-new-waypoint"
                 @click="openCreateWaypoint()"
               >
-                + 新建
+                新建标点
               </el-button>
             </div>
           </div>
 
           <div class="wm-list">
-            <div v-if="visibleWaypoints.length === 0" class="wm-empty">
-              当前筛选下暂无标点，可点「+ 新建」或开启「地图选点建标」。
+            <div v-if="waypointStatus === 'error'" class="wm-empty" role="status">
+              {{ waypoints.length ? '标点更新失败，显示上次读取结果' : '标点加载失败' }}
+              <button
+                type="button"
+                class="wm-link-btn"
+                @click="loadWaypointsForDimension(currentDim)"
+              >重试标点</button>
+            </div>
+            <div v-else-if="waypointStatus === 'loading' || (waypointStatus === 'idle' && loading)" class="wm-empty" role="status">
+              {{ waypoints.length ? '正在更新标点…' : '正在加载标点…' }}
+            </div>
+            <div v-else-if="waypointStatus === 'ready' && visibleWaypoints.length === 0" class="wm-empty" role="status">
+              {{ hasWaypointFilter ? '没有符合筛选条件的标点' : '这个维度还没有标点' }}
+              <button
+                v-if="hasWaypointFilter"
+                type="button"
+                class="wm-link-btn"
+                @click="clearWaypointFilters"
+              >清除筛选</button>
             </div>
             <article
               v-for="wp in visibleWaypoints"
               :key="wp.id"
               class="wm-card"
               :data-testid="`wp-item-${wp.visibility}`"
-              @click="flyToWaypoint(wp)"
             >
               <div class="wm-card__head">
                 <span class="wm-dot" :style="{ backgroundColor: wp.color }" />
@@ -1279,7 +1269,7 @@ onBeforeUnmount(() => {
                   type="button"
                   class="wm-card__title"
                   :aria-label="`定位到标点「${wp.name}」`"
-                  @click.stop="flyToWaypoint(wp)"
+                  @click="flyToWaypoint(wp)"
                 >{{ wp.name }}</button>
                 <span class="wm-badge" :class="`wm-badge--${wp.visibility}`">
                   {{ visibilityLabel(wp.visibility) }}
@@ -1287,10 +1277,10 @@ onBeforeUnmount(() => {
               </div>
               <div class="wm-card__meta">
                 <span class="wm-mono">{{ wp.x }}, {{ wp.y }}, {{ wp.z }}</span>
-                <span>发布者 {{ wp.owner_name }}</span>
+                <span>{{ wp.owner_name }}</span>
               </div>
               <p v-if="wp.description" class="wm-card__desc">{{ wp.description }}</p>
-              <div v-if="wp.can_edit || (wp.visibility === 'shared' && !wp.is_mine)" class="wm-card__ops" @click.stop>
+              <div v-if="wp.can_edit || (wp.visibility === 'shared' && !wp.is_mine)" class="wm-card__ops">
                 <button
                   v-if="wp.visibility === 'shared' && !wp.is_mine"
                   type="button"
@@ -1322,11 +1312,22 @@ onBeforeUnmount(() => {
         <!-- 版本管理面板 -->
         <div v-else class="wm-sidebar__content">
           <div class="wm-ver-hint">
-            {{ isAdmin ? '预览仅对你可见，回滚会更新全服地图' : '预览仅对你可见' }}
+            {{ isAdmin ? '回滚会更新全服地图' : '预览仅对你可见' }}
           </div>
           <div class="wm-list">
-            <div v-if="versions.length === 0" class="wm-empty">
-              暂无已渲染瓦片版本，上报点亮区块后等待定时刷新或由管理员手动渲染
+            <div v-if="versionStatus === 'error'" class="wm-empty" role="status">
+              {{ versions.length ? '版本更新失败，显示上次读取结果' : '版本加载失败' }}
+              <button
+                type="button"
+                class="wm-link-btn"
+                @click="loadVersionsForDimension(currentDim)"
+              >重试版本</button>
+            </div>
+            <div v-else-if="versionStatus === 'loading' || (versionStatus === 'idle' && loading)" class="wm-empty" role="status">
+              {{ versions.length ? '正在更新版本…' : '正在加载版本…' }}
+            </div>
+            <div v-else-if="versionStatus === 'ready' && versions.length === 0" class="wm-empty" role="status">
+              这个维度还没有可预览的版本
             </div>
             <article
               v-for="ver in versions"
@@ -1337,16 +1338,16 @@ onBeforeUnmount(() => {
             >
               <div class="wm-card__head">
                 <strong class="wm-mono">v{{ ver.version_no }}</strong>
-                <span class="wm-mono wm-muted">瓦片 ({{ ver.tx }}, {{ ver.ty }})</span>
+                <span class="wm-mono wm-muted">瓦片（{{ ver.tx }}，{{ ver.ty }}）</span>
                 <span class="wm-badge wm-badge--public" v-if="ver.is_current">当前</span>
                 <span class="wm-badge wm-badge--shared">{{ triggerReasonLabel(ver.trigger_reason) }}</span>
               </div>
               <div class="wm-card__meta">
-                <span>贡献者：{{ ver.contributor_name || '服务器' }}</span>
+                <span>{{ ver.contributor_name || '服务器' }}</span>
                 <span>{{ ver.lit_chunk_count }} 区块 · {{ formatBytes(ver.file_size_bytes) }}</span>
               </div>
               <div class="wm-card__meta">
-                <span>覆盖时间：{{ formatMapTime(ver.source_timestamp) }}</span>
+                <span>{{ formatMapTime(ver.source_timestamp) }}</span>
               </div>
               <details class="wm-details">
                 <summary data-testid="version-storage-badge">
@@ -1362,7 +1363,7 @@ onBeforeUnmount(() => {
                   data-testid="btn-preview-version"
                   @click="previewTileVersion(ver)"
                 >
-                  预览此版本
+                  预览
                 </button>
                 <button
                   v-if="isAdmin && !ver.is_current"
@@ -1371,7 +1372,7 @@ onBeforeUnmount(() => {
                   data-testid="btn-rollback-version"
                   @click="handleRollback(ver)"
                 >
-                  回滚到此版本
+                  回滚
                 </button>
               </div>
             </article>
@@ -1396,11 +1397,11 @@ onBeforeUnmount(() => {
       />
       <el-form label-position="top" :size="isMobile ? 'default' : 'small'">
         <el-form-item label="标点名称">
-          <el-input v-model="wpForm.name" maxlength="80" placeholder="例如：主城刷石机 / 秘密矿洞" />
+          <el-input v-model="wpForm.name" maxlength="80" />
         </el-form-item>
 
         <el-form-item label="可见范围">
-          <el-radio-group v-model="wpForm.visibility" class="wm-visibility">
+          <el-radio-group v-model="wpForm.visibility" class="wm-visibility" aria-label="可见范围">
             <el-radio value="personal" :disabled="editingWaypoint?.is_mine === false">个人 · 仅自己</el-radio>
             <el-radio value="shared">共享 · 全服可发现并订阅</el-radio>
             <el-radio value="public">公共 · 全服可见</el-radio>
@@ -1409,15 +1410,15 @@ onBeforeUnmount(() => {
 
         <div class="wm-coord-inputs">
           <el-form-item label="X">
-            <el-input-number v-model="wpForm.x" :controls="false" style="width: 100%" />
+            <el-input-number v-model="wpForm.x" :controls="false" class="wm-coordinate" />
           </el-form-item>
           <el-form-item label="Z">
-            <el-input-number v-model="wpForm.z" :controls="false" style="width: 100%" />
+            <el-input-number v-model="wpForm.z" :controls="false" class="wm-coordinate" />
           </el-form-item>
         </div>
 
         <el-form-item label="Y 高度">
-          <span v-if="waypointUsesSurface">保存时取该位置地表上方的高度</span>
+          <span v-if="waypointUsesSurface">保存时按地表计算</span>
           <template v-else>
             <span>当前 {{ editingWaypoint?.y }}</span>
             <el-button link type="primary" @click="refreshWaypointHeight = true">
@@ -1426,38 +1427,40 @@ onBeforeUnmount(() => {
           </template>
         </el-form-item>
 
-        <el-form-item label="标点颜色">
-          <div class="wm-color-row">
-            <button
-              v-for="(name, c) in COLOR_PRESETS"
-              :aria-label="`标点颜色 · ${name}`"
-              :aria-pressed="wpForm.color === c"
-              :key="c"
-              type="button"
-              class="wm-swatch"
-              :class="{ 'is-selected': wpForm.color === c }"
-              :style="{ backgroundColor: c }"
-              @click="wpForm.color = c"
-            />
-            <el-input v-model="wpForm.color" aria-label="颜色代码" class="wm-color-code" />
-          </div>
-        </el-form-item>
-
-        <el-form-item label="标点图标">
-          <el-select v-model="wpForm.icon" filterable allow-create>
-            <el-option v-for="(label, id) in WAYPOINT_ICONS" :key="id" :label="label" :value="id" />
-          </el-select>
-        </el-form-item>
-
         <el-form-item label="备注（可选）">
           <el-input
             v-model="wpForm.description"
             type="textarea"
             :rows="2"
             maxlength="300"
-            placeholder="补充用途、传送方式或注意事项"
           />
         </el-form-item>
+
+        <details :open="waypointAppearanceOpen" class="wm-appearance" @toggle="waypointAppearanceOpen = ($event.target as HTMLDetailsElement).open">
+          <summary>标点外观</summary>
+          <el-form-item label="标点颜色">
+            <div class="wm-color-row">
+              <button
+                v-for="(name, c) in COLOR_PRESETS"
+                :aria-label="`标点颜色 · ${name}`"
+                :aria-pressed="wpForm.color === c"
+                :key="c"
+                type="button"
+                class="wm-swatch"
+                :class="{ 'is-selected': wpForm.color === c }"
+                :style="{ backgroundColor: c }"
+                @click="wpForm.color = c"
+              />
+              <el-input v-model="wpForm.color" aria-label="颜色代码" class="wm-color-code" />
+            </div>
+          </el-form-item>
+
+          <el-form-item label="标点图标">
+            <el-select v-model="wpForm.icon" filterable allow-create>
+              <el-option v-for="(label, id) in WAYPOINT_ICONS" :key="id" :label="label" :value="id" />
+            </el-select>
+          </el-form-item>
+        </details>
       </el-form>
       <template #footer>
         <el-button size="small" @click="wpDialogOpen = false">取消</el-button>
@@ -1479,12 +1482,13 @@ onBeforeUnmount(() => {
     <!-- 管理员：固定时间覆盖与服务器地图渲染设置弹窗 -->
     <el-dialog
       v-model="settingsDialogOpen"
-      title="地图更新与历史版本"
+      title="地图设置"
+      class="wm-settings-dialog"
       width="min(560px, calc(100vw - 32px))"
       @close="endSettingsSession"
     >
       <div v-if="settingsLoading" role="status">正在读取地图设置…</div>
-      <div v-else-if="!savedSettings" role="alert">
+      <div v-else-if="!savedSettings" class="wm-settings-error" role="alert">
         无法读取地图设置
         <el-button @click="openSettingsDialog">重新加载</el-button>
       </div>
@@ -1495,139 +1499,146 @@ onBeforeUnmount(() => {
         :label-width="isMobile ? undefined : '150px'"
         size="small"
       >
-        <el-form-item label="允许客户端同步">
-          <el-switch v-model="settingsForm.sync_enabled" />
-        </el-form-item>
-        <el-form-item label="启用固定周期覆盖">
-          <el-switch v-model="settingsForm.auto_render_enabled" />
-        </el-form-item>
-        <el-form-item v-if="savedSettings.render_engine" label="渲染引擎">
-          <div class="wm-engine">
-            <el-select v-model="settingsForm.render_engine" class="wm-engine-select">
-              <el-option label="自动（优先 Rust）" value="auto" />
-              <el-option label="Rust 原生引擎" value="rust" />
-              <el-option label="Python 多进程" value="python" />
-            </el-select>
-            <span class="wm-muted">
-              {{ savedSettings.rust_renderer_available ? 'Rust 引擎就绪' : '未检测到 Rust，将使用 Python' }}
-            </span>
-          </div>
-        </el-form-item>
-        <el-form-item label="固定刷新周期（秒）">
-          <el-input-number
-            v-model="settingsForm.refresh_interval_seconds"
-            :min="10"
-            :max="86400"
-            :step="30"
-          />
-        </el-form-item>
-        <el-form-item label="历史像素差异压缩">
-          <el-switch v-model="settingsForm.enable_pixel_delta" />
-        </el-form-item>
-        <el-form-item label="每瓦片保留版本数">
-          <el-input-number
-            v-model="settingsForm.version_retention_count"
-            :min="1"
-            :max="500"
-            :step="5"
-          />
-        </el-form-item>
-        <el-form-item label="历史版本保留天数">
-          <el-input-number
-            v-model="settingsForm.version_retention_days"
-            :min="1"
-            :max="3650"
-            :step="7"
-          />
-        </el-form-item>
-        <el-form-item label="自动清理周期（小时）">
-          <el-input-number
-            v-model="settingsForm.gc_interval_hours"
-            :min="1"
-            :max="720"
-            :step="6"
-          />
-        </el-form-item>
+        <fieldset class="wm-settings-group">
+          <legend>同步与渲染</legend>
+          <el-form-item label="允许客户端同步">
+            <el-switch v-model="settingsForm.sync_enabled" />
+          </el-form-item>
+          <el-form-item label="启用固定周期覆盖">
+            <el-switch v-model="settingsForm.auto_render_enabled" />
+          </el-form-item>
+          <el-form-item v-if="savedSettings.render_engine" label="渲染引擎">
+            <div class="wm-engine">
+              <el-select v-model="settingsForm.render_engine" class="wm-engine-select">
+                <el-option label="自动（优先 Rust）" value="auto" />
+                <el-option label="Rust 原生引擎" value="rust" />
+                <el-option label="Python 多进程" value="python" />
+              </el-select>
+              <span class="wm-muted">
+                {{ savedSettings.rust_renderer_available ? 'Rust 引擎就绪' : '未检测到 Rust，将使用 Python' }}
+              </span>
+            </div>
+          </el-form-item>
+          <el-form-item label="固定刷新周期（秒）">
+            <el-input-number
+              v-model="settingsForm.refresh_interval_seconds"
+              :min="10"
+              :max="86400"
+              :step="30"
+            />
+          </el-form-item>
+        </fieldset>
+        <fieldset class="wm-settings-group">
+          <legend>历史版本保留规则</legend>
+          <el-form-item label="历史像素差异压缩">
+            <el-switch v-model="settingsForm.enable_pixel_delta" />
+          </el-form-item>
+          <el-form-item label="每瓦片保留版本数">
+            <el-input-number
+              v-model="settingsForm.version_retention_count"
+              :min="1"
+              :max="500"
+              :step="5"
+            />
+          </el-form-item>
+          <el-form-item label="历史版本保留天数">
+            <el-input-number
+              v-model="settingsForm.version_retention_days"
+              :min="1"
+              :max="3650"
+              :step="7"
+            />
+          </el-form-item>
+          <el-form-item label="自动清理周期（小时）">
+            <el-input-number
+              v-model="settingsForm.gc_interval_hours"
+              :min="1"
+              :max="720"
+              :step="6"
+            />
+          </el-form-item>
+        </fieldset>
         <el-form-item>
           <el-button type="primary" :loading="savingSettings" @click="saveMapSettings">
-            保存定时与清理设置
+            保存设置
           </el-button>
         </el-form-item>
       </el-form>
 
-      <section v-if="savedSettings" class="wm-cleanup">
-        <div class="wm-manual-box__title">清理全服历史版本</div>
-        <p>已生效 · 每张瓦片最多保留 {{ savedSettings.version_retention_count }} 个版本，最长 {{ savedSettings.version_retention_days }} 天</p>
-        <p v-if="settingsDirty" role="status">设置尚未保存。请先保存，或关闭后重新打开设置再清理</p>
-        <el-button
-          :loading="runningGc"
-          :disabled="!!settingsDirty || savingSettings"
-          data-testid="btn-gc-now"
-          @click="runManualGc"
-        >
-          清理过期版本
-        </el-button>
-      </section>
-
-      <div v-if="savedSettings && storageStats" class="wm-storage-bar">
-        <span>快照总计 <strong>{{ storageStats.total_versions }}</strong></span>
-        <span>·</span>
-        <span>全图 <strong>{{ storageStats.full_versions }}</strong> / 差异快照 <strong>{{ storageStats.delta_versions }}</strong></span>
-        <span>·</span>
-        <span>占用 <strong>{{ formatBytes(storageStats.total_bytes) }}</strong></span>
-      </div>
-
-      <div class="wm-divider" />
-
-      <div class="wm-manual-box">
-        <div class="wm-manual-box__title">手动渲染 · {{ dimensionName(currentDim) }}</div>
-        <div class="wm-manual-box__opts">
-          <el-checkbox v-model="renderOpts.force">强制重绘所有已点亮区块</el-checkbox>
-          <el-checkbox v-model="renderOpts.discoverFromWorld">
-            自动扫描服务器 .mca 发现未点亮区块
-          </el-checkbox>
-        </div>
-        <el-button
-          size="small"
-          type="primary"
-          :loading="renderingNow"
-          @click="runManualRender"
-        >
-          {{ renderingNow ? '后台渲染中…' : `渲染${dimensionName(currentDim)}` }}
-        </el-button>
-        <div
-          v-if="renderProgress && renderProgress.phase !== 'idle'"
-          class="wm-manual-progress"
-        >
-          <div class="wm-manual-progress__text">
-            <span>{{ renderPhaseLabel }}</span>
-            <span class="wm-mono">{{ renderProgressPercent }}%</span>
+      <details v-if="savedSettings" class="wm-settings-detail">
+        <summary>快照存储与清理</summary>
+        <div class="wm-cleanup">
+          <p>当前规则 · 每张瓦片最多保留 {{ savedSettings.version_retention_count }} 个版本，最长 {{ savedSettings.version_retention_days }} 天</p>
+          <div v-if="storageStats" class="wm-storage-bar">
+            <span>完整快照 {{ storageStats.full_versions }} 份</span>
+            <span>差异快照 {{ storageStats.delta_versions }} 份</span>
+            <strong>共 {{ storageStats.total_versions }} 份 · {{ formatBytes(storageStats.total_bytes) }}</strong>
           </div>
-          <el-progress
-            :percentage="renderProgressPercent"
-            :status="
-              renderProgress.phase === 'completed'
-                ? 'success'
-                : renderProgress.phase === 'failed'
-                  ? 'exception'
-                  : undefined
-            "
-            :stroke-width="8"
-            :show-text="false"
-          />
+          <p v-if="settingsDirty" role="status">设置尚未保存。保存后可按新规则清理。</p>
+          <el-button
+            :loading="runningGc"
+            :disabled="!!settingsDirty || savingSettings"
+            data-testid="btn-gc-now"
+            @click="runManualGc"
+          >
+            清理全服过期快照
+          </el-button>
         </div>
-      </div>
+      </details>
 
-      <div v-if="recentRuns.length > 0" class="wm-runs">
-        <div class="wm-manual-box__title">最近渲染记录</div>
-        <div v-for="run in recentRuns" :key="run.id" class="wm-run-row">
-          <span class="wm-mono">#{{ run.id }}</span>
-          <span>{{ run.trigger_reason === 'scheduled' ? '定时覆盖' : '手动触发' }}</span>
-          <span>{{ { running: '进行中', completed: '已完成', failed: '失败' }[run.status] }}</span>
-          <span>{{ run.chunks_processed }} 块 / {{ run.tiles_updated }} 瓦片 / +{{ run.new_versions_created }} 版</span>
-          <span class="wm-muted">{{ formatMapTime(run.started_at) }}</span>
+      <details class="wm-settings-detail">
+        <summary>手动渲染 · {{ dimensionName(currentDim) }}</summary>
+        <div class="wm-manual-box">
+          <div class="wm-manual-box__opts">
+            <el-checkbox v-model="renderOpts.force">强制重绘所有已点亮区块</el-checkbox>
+            <el-checkbox v-model="renderOpts.discoverFromWorld">
+              自动扫描服务器 .mca 发现未点亮区块
+            </el-checkbox>
+          </div>
+          <el-button
+            size="small"
+            type="primary"
+            :loading="renderingNow"
+            @click="runManualRender"
+          >
+            {{ renderingNow ? '后台渲染中…' : `渲染${dimensionName(currentDim)}` }}
+          </el-button>
+          <div
+            v-if="renderProgress && renderProgress.phase !== 'idle'"
+            class="wm-manual-progress"
+          >
+            <div class="wm-manual-progress__text">
+              <span>{{ renderPhaseLabel }}</span>
+              <span class="wm-mono">{{ renderProgressPercent }}%</span>
+            </div>
+            <el-progress
+              :percentage="renderProgressPercent"
+              :status="
+                renderProgress.phase === 'completed'
+                  ? 'success'
+                  : renderProgress.phase === 'failed'
+                    ? 'exception'
+                    : undefined
+              "
+              :stroke-width="8"
+              :show-text="false"
+            />
+          </div>
         </div>
-      </div>
+      </details>
+
+      <details v-if="recentRuns.length > 0" class="wm-settings-detail">
+        <summary>最近渲染记录</summary>
+        <div class="wm-runs">
+          <div v-for="run in recentRuns" :key="run.id" class="wm-run-row">
+            <span class="wm-mono">#{{ run.id }}</span>
+            <span>{{ run.trigger_reason === 'scheduled' ? '定时覆盖' : '手动触发' }}</span>
+            <span>{{ { running: '进行中', completed: '已完成', failed: '失败' }[run.status] }}</span>
+            <span>{{ run.chunks_processed }} 块 / {{ run.tiles_updated }} 瓦片 / +{{ run.new_versions_created }} 版</span>
+            <span class="wm-muted">{{ formatMapTime(run.started_at) }}</span>
+          </div>
+        </div>
+      </details>
     </el-dialog>
   </div>
 </template>
@@ -1640,27 +1651,11 @@ onBeforeUnmount(() => {
   min-height: 0;
   background-color: var(--pch-bg);
   color: var(--pch-text);
-}
-
-.wm-render-progress-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: var(--pch-bg-raised);
-  border: 1px solid var(--pch-hairline-light);
-  font-size: 12px;
-  color: var(--pch-text);
-}
-
-.wm-render-progress-pill__label {
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
+  line-break: strict;
 }
 
 .wm-manual-progress {
-  margin-top: 10px;
+  margin-top: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1674,63 +1669,72 @@ onBeforeUnmount(() => {
 }
 
 .wm-topbar {
+  z-index: 50;
   flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--pch-space-2);
-  padding: var(--pch-space-2) var(--pch-space-3);
+  gap: 8px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--pch-hairline);
-  background-color: var(--pch-bg-panel);
+  background: var(--pch-bg-panel);
 }
 
-.wm-topbar__group,
 .wm-topbar__actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: var(--pch-space-2);
+  gap: 4px;
+  flex: 0 0 auto;
 }
 
-.wm-dim-tabs {
-  display: inline-flex;
-  border: 1px solid var(--pch-hairline-light);
+.wm-dimension, .wm-control {
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid transparent;
   border-radius: var(--pch-radius-sm);
-  overflow: hidden;
+  color: var(--pch-text-strong);
+  font: inherit;
+  font-size: var(--pch-text-sm);
 }
 
-.wm-dim-btn {
-  padding: 4px 10px;
-  border: none;
-  background-color: var(--pch-bg-raised);
-  color: var(--pch-text-muted);
-  font-size: var(--pch-text-xs);
+.wm-dimension {
+  width: auto;
+  min-width: 0;
+  max-width: 50%;
+  border-color: var(--pch-hairline-light);
+  background: var(--pch-bg-panel);
   cursor: pointer;
 }
 
-.wm-dim-btn.is-active {
-  background-color: var(--pch-accent-low);
+.wm-control {
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.wm-control:hover, .wm-tool-item:hover {
+  background: var(--pch-bg-raised);
+}
+
+.wm-control.is-active {
+  background: var(--pch-accent-low);
   color: var(--pch-accent);
-  font-weight: 600;
 }
 
 .wm-details {
-  font-size: var(--pch-text-sm);
   color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
   overflow-wrap: anywhere;
 }
+
 .wm-details summary {
-  cursor: pointer;
-  padding: 4px 0;
+  min-height: 28px;
+  align-content: center;
   color: var(--pch-text);
-}
-.wm-topbar__actions :deep(.el-button + .el-button) {
-  margin-left: 0;
+  cursor: pointer;
 }
 .wm-cleanup {
-  border-top: 1px solid var(--pch-hairline);
-  padding: 16px 0;
+  padding: 4px 0 12px;
   display: grid;
   gap: 8px;
   justify-items: start;
@@ -1755,7 +1759,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: var(--pch-space-2);
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: var(--pch-space-2) 12px;
   background-color: var(--pch-dirt-soft);
   border-bottom: 1px solid var(--pch-dirt);
   color: var(--pch-text-strong);
@@ -1779,81 +1783,131 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.wm-mobile-top {
-  display: none;
-}
-
 .wm-map-controls {
   position: absolute;
-  right: var(--pch-space-3);
-  bottom: var(--pch-space-3);
+  right: 12px;
+  bottom: max(12px, env(safe-area-inset-bottom));
   z-index: 20;
-  display: flex;
-  flex-direction: column;
-  gap: var(--pch-space-2);
+  display: grid;
+  gap: 8px;
 }
 
 .wm-fab-group {
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--pch-radius-md);
+  display: grid;
   border: 1px solid var(--pch-hairline-light);
-  background-color: color-mix(in srgb, var(--pch-bg-panel) 90%, transparent);
-  backdrop-filter: blur(8px);
-  box-shadow: var(--pch-shadow-panel);
-  overflow: hidden;
-}
-
-.wm-fab-group--mobile-only {
-  display: none;
+  border-radius: var(--pch-radius-md);
+  background: var(--pch-bg-panel);
 }
 
 .wm-fab {
-  width: 36px;
-  height: 36px;
+  width: 44px;
+  height: 44px;
   padding: 0;
-  border: none;
+  border: 0;
   border-bottom: 1px solid var(--pch-hairline);
-  background-color: transparent;
+  background: transparent;
   color: var(--pch-text-strong);
-  font-size: 18px;
+  font-size: 20px;
   line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   cursor: pointer;
   touch-action: manipulation;
-  transition: background-color var(--pch-dur-fast) var(--pch-ease),
-    color var(--pch-dur-fast) var(--pch-ease);
 }
 
 .wm-fab:last-child {
-  border-bottom: none;
+  border-bottom: 0;
 }
 
-.wm-fab:hover {
-  background-color: var(--pch-bg-raised);
+.wm-fab:hover, .wm-center:hover {
+  background: var(--pch-bg-raised);
 }
 
-.wm-fab:active {
-  background-color: var(--pch-accent-low);
+.wm-center {
+  min-height: 44px;
+  padding: 0 4px;
+  border-color: var(--pch-hairline-light);
+  border-radius: var(--pch-radius-md);
+  background: var(--pch-bg-panel);
 }
 
-.wm-fab.is-active {
-  background-color: var(--pch-accent-low);
-  color: var(--pch-accent);
+.wm-map-status {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px);
+  padding: 4px 8px;
+  border: 1px solid var(--pch-hairline-light);
+  border-radius: var(--pch-radius-sm);
+  background: var(--pch-bg-panel);
+  color: var(--pch-text);
+  font-size: var(--pch-text-xs);
 }
 
-.wm-mobile-tools-backdrop,
-.wm-mobile-tools-menu,
-.wm-mobile-sheet-trigger,
-.wm-sheet-backdrop,
-.wm-sidebar__sheet-bar {
-  display: none;
+.wm-tools {
+  position: relative;
+}
+
+.wm-tools__panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  display: grid;
+  width: min(248px, calc(100vw - 24px));
+  max-height: 60dvh;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--pch-hairline-light);
+  border-radius: var(--pch-radius-md);
+  background: var(--pch-bg-panel);
+  box-shadow: var(--pch-shadow-panel);
+}
+
+.wm-tools__meta {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-bottom: 1px solid var(--pch-hairline);
+  color: var(--pch-text-muted);
+  font-size: var(--pch-text-xs);
+}
+
+.wm-tools__meta strong {
+  color: var(--pch-text-strong);
+}
+
+.wm-tool-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--pch-radius-sm);
+  background: transparent;
+  color: var(--pch-text);
+  font: inherit;
+  font-size: var(--pch-text-sm);
+  text-align: left;
+  cursor: pointer;
+}
+
+.wm-tool-item:disabled {
+  color: var(--pch-text-muted);
+  cursor: default;
+}
+
+.wm-tools-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 45;
 }
 
 .wm-sidebar {
-  flex: 0 0 330px;
+  flex: 0 0 328px;
   max-width: 90vw;
   display: flex;
   flex-direction: column;
@@ -1865,12 +1919,13 @@ onBeforeUnmount(() => {
 .wm-sidebar__tabs {
   flex: 0 0 auto;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1fr auto;
+  align-items: stretch;
   border-bottom: 1px solid var(--pch-hairline);
 }
 
 .wm-stab {
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: var(--pch-space-2) 12px;
   border: none;
   border-bottom: 2px solid transparent;
   background-color: transparent;
@@ -1886,6 +1941,18 @@ onBeforeUnmount(() => {
   background-color: var(--pch-bg-raised);
 }
 
+.wm-sidebar__map-status {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline: 12px;
+  border-bottom: 1px solid var(--pch-hairline);
+  color: var(--pch-text);
+  font-size: var(--pch-text-sm);
+}
+
 .wm-sidebar__content {
   flex: 1 1 auto;
   min-height: 0;
@@ -1895,7 +1962,7 @@ onBeforeUnmount(() => {
 
 .wm-wp-controls {
   flex: 0 0 auto;
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: var(--pch-space-2) 12px;
   border-bottom: 1px solid var(--pch-hairline);
   display: flex;
   flex-direction: column;
@@ -1925,12 +1992,6 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.wm-chip--personal.is-active {
-  border-color: var(--pch-redstone);
-  background-color: var(--pch-redstone-soft);
-  color: var(--pch-redstone);
-}
-
 .wm-search-row {
   display: flex;
   gap: var(--pch-space-2);
@@ -1938,7 +1999,7 @@ onBeforeUnmount(() => {
 
 .wm-ver-hint {
   flex: 0 0 auto;
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: var(--pch-space-2) 12px;
   border-bottom: 1px solid var(--pch-hairline);
   color: var(--pch-text-muted);
   font-size: var(--pch-text-xs);
@@ -1948,46 +2009,49 @@ onBeforeUnmount(() => {
 .wm-list {
   flex: 1 1 auto;
   overflow-y: auto;
-  padding: var(--pch-space-2) var(--pch-space-3);
-  display: flex;
-  flex-direction: column;
-  gap: var(--pch-space-2);
+  padding: 0 12px;
 }
 
 .wm-empty {
-  padding: var(--pch-space-4) var(--pch-space-2);
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 24px 8px;
   color: var(--pch-text-muted);
-  font-size: var(--pch-text-xs);
+  font-size: var(--pch-text-sm);
   text-align: center;
 }
 
 .wm-card {
-  padding: var(--pch-space-2) var(--pch-space-3);
-  border-radius: var(--pch-radius-md);
-  border: 1px solid var(--pch-hairline);
-  background-color: var(--pch-bg-raised);
+  padding: 12px 0;
+  border-bottom: 1px solid var(--pch-hairline);
   display: flex;
   flex-direction: column;
   gap: 4px;
-  cursor: pointer;
-  transition: border-color var(--pch-dur-fast) var(--pch-ease);
+}
+
+.wm-sidebar__close {
+  margin: 4px 8px;
+  color: var(--pch-text-muted);
+}
+
+.wm-stab span {
+  margin-left: 4px;
+  font-size: var(--pch-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .wm-card__title:hover {
   text-decoration: underline;
 }
-.wm-card__title:focus-visible,
-.wm-swatch:focus-visible,
-.wm-link-btn:focus-visible {
+
+.wm-page :is(button, select, summary):focus-visible {
   outline: 2px solid var(--pch-accent);
-  outline-offset: 2px;
-}
-.wm-card:hover {
-  border-color: var(--pch-hairline-light);
+  outline-offset: -2px;
 }
 
 .wm-card.is-previewing {
-  border-color: var(--pch-dirt);
+  border-bottom-color: var(--pch-accent);
 }
 
 .wm-card__head {
@@ -2015,15 +2079,15 @@ onBeforeUnmount(() => {
 }
 
 .wm-dot {
-  width: 9px;
-  height: 9px;
+  width: 8px;
+  height: 8px;
   border-radius: 2px;
   flex: 0 0 auto;
 }
 
 .wm-badge {
   font-size: var(--pch-text-2xs);
-  padding: 1px 6px;
+  padding: 0 4px;
   border-radius: var(--pch-radius-sm);
   font-weight: 600;
   flex: 0 0 auto;
@@ -2047,19 +2111,13 @@ onBeforeUnmount(() => {
 .wm-storage-bar {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: var(--pch-space-2);
-  border-radius: var(--pch-radius-sm);
-  border: 1px solid var(--pch-hairline);
-  background-color: var(--pch-bg-raised);
+  gap: 4px 12px;
   font-size: var(--pch-text-xs);
   color: var(--pch-text-muted);
 }
 
 .wm-storage-bar strong {
-  color: var(--pch-text-strong);
+  color: var(--pch-text);
 }
 
 .wm-card__meta {
@@ -2071,6 +2129,8 @@ onBeforeUnmount(() => {
 }
 
 .wm-card__desc {
+  margin: 0;
+  overflow-wrap: anywhere;
   font-size: var(--pch-text-xs);
   color: var(--pch-text);
   line-height: 1.4;
@@ -2078,8 +2138,8 @@ onBeforeUnmount(() => {
 
 .wm-card__ops {
   display: flex;
-  gap: var(--pch-space-3);
-  margin-top: 2px;
+  gap: 12px;
+  margin-top: 4px;
 }
 
 .wm-link-btn {
@@ -2131,32 +2191,56 @@ onBeforeUnmount(() => {
   border-color: var(--pch-text-strong);
 }
 
-.wm-divider {
-  height: 1px;
-  background-color: var(--pch-hairline);
-  margin: var(--pch-space-3) 0;
+.wm-settings-group {
+  min-width: 0;
+  margin: 0 0 12px;
+  padding: 4px 0 0;
+  border: 0;
+}
+
+.wm-settings-group legend, .wm-settings-detail summary {
+  color: var(--pch-text-strong);
+  font-size: var(--pch-text-sm);
+  font-weight: 600;
+}
+
+.wm-settings-detail {
+  border-top: 1px solid var(--pch-hairline);
+  line-height: 1.5;
+}
+
+.wm-settings-detail summary {
+  padding: 12px 0;
+  cursor: pointer;
+}
+
+.wm-settings-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .wm-manual-box {
-  display: flex;
-  flex-direction: column;
-  gap: var(--pch-space-2);
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  padding-bottom: 12px;
 }
 
-.wm-manual-box__title {
-  font-size: var(--pch-text-sm);
-  font-weight: 600;
-  color: var(--pch-text-strong);
+:global(.wm-waypoint-dialog .el-dialog__body),
+:global(.wm-settings-dialog .el-dialog__body) {
+  max-height: min(62dvh, 560px);
+  overflow-y: auto;
 }
 
 .wm-manual-box__opts {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--pch-space-3);
+  gap: 12px;
 }
 
 .wm-runs {
-  margin-top: var(--pch-space-3);
+  margin-top: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2182,250 +2266,91 @@ onBeforeUnmount(() => {
   color: var(--pch-text-muted);
 }
 
+.wm-coordinate {
+  width: 100%;
+}
+
+.wm-appearance {
+  width: 100%;
+  border-top: 1px solid var(--pch-hairline);
+}
+
+.wm-appearance summary {
+  padding: 8px 0;
+  cursor: pointer;
+  color: var(--pch-text);
+}
+
 @media (max-width: 820px) {
-  .wm-link-btn, .wm-card__title, .wm-chip, .wm-dim-btn,
-  .wm-mobile-tool-item, .wm-mobile-sheet-trigger, .wm-stab,
-  .wm-visibility :deep(.el-radio), .wm-sidebar__sheet-bar {
-    min-height: 40px;
+  .wm-topbar {
+    gap: 4px;
+    padding: 4px 8px;
   }
+
+  .wm-dimension,
+  .wm-control {
+    min-height: 44px;
+    padding-inline: 8px;
+  }
+
+  .wm-preview-bar {
+    flex-wrap: wrap;
+    padding: 4px 8px;
+  }
+
+  .wm-map-controls {
+    right: 8px;
+    bottom: max(8px, env(safe-area-inset-bottom));
+  }
+
+  .wm-link-btn, .wm-card__title, .wm-chip,
+  .wm-stab, .wm-visibility :deep(.el-radio) {
+    min-height: 44px;
+  }
+
   .wm-link-btn, .wm-card__title {
-    font-size: var(--pch-text-base);
-    min-width: 40px;
+    font-size: var(--pch-text-sm);
+    min-width: 44px;
   }
+
   .wm-card__ops {
     gap: 16px;
     flex-wrap: wrap;
   }
+
   .wm-card__ops .wm-link-btn--danger {
-    margin-left: auto;
+    margin-inline-start: auto;
   }
+
   .wm-filter-row {
     flex-wrap: nowrap;
     overflow-x: auto;
     white-space: nowrap;
   }
+
   .wm-swatch {
-    width: 40px;
-    height: 40px;
-  }
-  .wm-topbar {
-    display: none;
-  }
-
-  .wm-preview-bar {
-    flex-wrap: wrap;
-    padding: 6px var(--pch-space-2);
-    font-size: var(--pch-text-2xs);
-  }
-
-  .wm-mobile-top {
-    position: absolute;
-    top: var(--pch-space-2);
-    left: var(--pch-space-2);
-    right: 58px;
-    z-index: 20;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    pointer-events: none;
-  }
-
-  .wm-dim-tabs--floating {
-    pointer-events: auto;
-    background-color: color-mix(in srgb, var(--pch-bg-panel) 88%, transparent);
-    backdrop-filter: blur(8px);
-    box-shadow: var(--pch-shadow-panel);
-    max-width: 100%;
-    overflow-x: auto;
-  }
-
-  .wm-dim-tabs--floating .wm-dim-btn {
-    padding: 5px 10px;
-    white-space: nowrap;
-    background-color: transparent;
-  }
-
-  .wm-dim-tabs--floating .wm-dim-btn.is-active {
-    background-color: var(--pch-accent-low);
-  }
-
-  .wm-render-progress-pill--floating {
-    pointer-events: auto;
-    padding: 3px 8px;
-    backdrop-filter: blur(6px);
-  }
-
-  .wm-map-controls {
-    right: var(--pch-space-2);
-    bottom: calc(52px + env(safe-area-inset-bottom, 0px));
-    z-index: 25;
-  }
-
-  .wm-fab-group--mobile-only {
-    display: flex;
-  }
-
-  .wm-fab {
-    width: 40px;
-    height: 40px;
-  }
-
-  .wm-mobile-tools-backdrop {
-    display: block;
-    position: absolute;
-    inset: 0;
-    z-index: 24;
-  }
-
-  .wm-mobile-tools-menu {
-    display: flex;
-    flex-direction: column;
-    gap: var(--pch-space-2);
-    position: absolute;
-    right: 56px;
-    bottom: calc(52px + env(safe-area-inset-bottom, 0px));
-    z-index: 25;
-    width: min(244px, calc(100vw - 72px));
-    padding: var(--pch-space-2) var(--pch-space-3);
-    border-radius: var(--pch-radius-md);
-    border: 1px solid var(--pch-hairline-light);
-    background-color: color-mix(in srgb, var(--pch-bg-panel) 95%, transparent);
-    backdrop-filter: blur(10px);
-    box-shadow: var(--pch-shadow-panel);
-  }
-
-  .wm-mobile-tools__meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: var(--pch-text-2xs);
-    color: var(--pch-text-muted);
-  }
-
-  .wm-mobile-tools__meta strong {
-    color: var(--pch-text-strong);
-  }
-
-  .wm-mobile-tools__sub {
-    font-size: var(--pch-text-2xs);
-    color: var(--pch-text-muted);
-    padding-bottom: var(--pch-space-1);
-    border-bottom: 1px solid var(--pch-hairline);
-  }
-
-  .wm-mobile-tools__list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .wm-mobile-tool-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid var(--pch-hairline);
-    border-radius: var(--pch-radius-sm);
-    background-color: var(--pch-bg-raised);
-    color: var(--pch-text-strong);
-    font-size: var(--pch-text-xs);
-    text-align: left;
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-
-  .wm-mobile-tool-item:disabled {
-    opacity: 0.6;
-  }
-
-  .wm-mobile-tool-item__state {
-    font-size: var(--pch-text-2xs);
-    color: var(--pch-text-muted);
-  }
-
-  .wm-mobile-sheet-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    position: absolute;
-    right: var(--pch-space-2);
-    bottom: calc(var(--pch-space-2) + env(safe-area-inset-bottom, 0px));
-    z-index: 25;
-    padding: 6px 12px;
-    border-radius: 999px;
-    border: 1px solid var(--pch-hairline-light);
-    background-color: color-mix(in srgb, var(--pch-bg-panel) 92%, transparent);
-    backdrop-filter: blur(8px);
-    color: var(--pch-text-strong);
-    font-size: var(--pch-text-xs);
-    font-weight: 600;
-    box-shadow: var(--pch-shadow-panel);
-    cursor: pointer;
-    touch-action: manipulation;
-  }
-
-  .wm-mobile-sheet-trigger__sep {
-    color: var(--pch-text-muted);
+    width: 44px;
+    height: 44px;
   }
 
   .wm-sheet-backdrop {
-    display: block;
     position: absolute;
     inset: 0;
     z-index: 35;
-    background-color: color-mix(in srgb, var(--pch-bg) 45%, transparent);
-    backdrop-filter: blur(2px);
+    background: color-mix(in srgb, var(--pch-bg) 40%, transparent);
   }
 
   .wm-sidebar {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
+    inset: auto 0 0;
     z-index: 40;
-    flex: none;
     width: 100%;
     max-width: none;
-    height: min(64%, 480px);
-    border-left: none;
+    height: min(76%, 520px);
+    border-left: 0;
     border-top: 1px solid var(--pch-hairline-light);
-    border-radius: var(--pch-radius-lg) var(--pch-radius-lg) 0 0;
-    box-shadow: var(--pch-shadow-panel);
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-  }
-
-  .wm-sidebar__sheet-bar {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-    min-height: 40px;
-    padding: 8px var(--pch-space-3) 6px;
-    flex: 0 0 auto;
-  }
-
-  .wm-sidebar__grabber {
-    width: 36px;
-    height: 4px;
-    border-radius: 999px;
-    background-color: var(--pch-hairline-light);
-  }
-
-  .wm-sidebar__close {
-    min-height: 40px;
-    position: absolute;
-    right: var(--pch-space-3);
-    top: 50%;
-    transform: translateY(-50%);
-    border: none;
-    background: none;
-    color: var(--pch-text-muted);
-    font-size: var(--pch-text-xs);
-    padding: 2px 6px;
-    cursor: pointer;
+    border-radius: var(--pch-radius-md) var(--pch-radius-md) 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
   }
 }
 </style>

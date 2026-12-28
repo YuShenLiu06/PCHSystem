@@ -1,10 +1,16 @@
 """全服地图定时刷新配置与手动触发渲染端点。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, Security, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import ViewerIdentity, get_current_viewer, require_role, require_service_token
+from app.api.deps import (
+    ViewerIdentity,
+    bearer_scheme,
+    get_current_viewer,
+    require_role,
+    require_service_token,
+)
 from app.core.config import get_settings
 from app.core.db import get_session
 from app.models.user import WebAccount
@@ -33,13 +39,23 @@ from app.services.worldmap.storage import MapDataNotConfigured
 router = APIRouter()
 
 
-@router.get("/settings", response_model=RenderSettingsResponse, summary="查看固定周期刷新设置与最近渲染记录")
+@router.get("/settings", response_model=RenderSettingsResponse, summary="查看地图设置与最近渲染记录（完整游戏入口仅管理员可见）")
 async def get_map_settings(
-    _viewer: ViewerIdentity = Depends(get_current_viewer),
+    response: Response,
+    viewer: ViewerIdentity = Depends(get_current_viewer),
+    authorization: str | None = Security(bearer_scheme),
     session: AsyncSession = Depends(get_session),
 ) -> RenderSettingsResponse:
     s = get_settings()
-    snap = await worldmap_repo.get_settings_snapshot(session)
+    include_directory = (
+        authorization is not None and viewer.account is not None
+        and viewer.account.role in ("admin", "owner")
+    )
+    if include_directory:
+        response.headers["Cache-Control"] = "private, no-store"
+    snap = await worldmap_repo.get_settings_snapshot(
+        session, include_server_directory=include_directory
+    )
     runs = await worldmap_repo.list_recent_render_runs(session, limit=10)
     stats = await worldmap_repo.get_storage_stats(session)
     return RenderSettingsResponse(
@@ -54,7 +70,7 @@ async def get_map_settings(
     )
 
 
-@router.patch("/settings", response_model=WorldMapSettings, summary="调整固定刷新间隔与开关（仅管理员）")
+@router.patch("/settings", response_model=WorldMapSettings, summary="调整地图设置与游戏入口（仅管理员）")
 async def patch_map_settings(
     body: WorldMapSettingsUpdate,
     _admin: WebAccount = Depends(require_role("admin")),
@@ -62,7 +78,8 @@ async def patch_map_settings(
 ) -> WorldMapSettings:
     updated = await worldmap_repo.update_settings(session, body)
     await session.commit()
-    scheduler.notify_settings_changed()
+    if body.model_dump(exclude_none=True, exclude={"server_directory"}):
+        scheduler.notify_settings_changed()
     return updated
 
 

@@ -5,7 +5,7 @@ import { useRoute } from 'vue-router'
 import BrandLogo from '../BrandLogo.vue'
 import AppNav from './AppNav.vue'
 import UserMenu from './UserMenu.vue'
-import { APP_VERSION } from '../../version'
+import { Close } from '@element-plus/icons-vue'
 import { useAuthStore } from '../../stores/auth'
 
 const route = useRoute()
@@ -13,7 +13,7 @@ const auth = useAuthStore()
 const drawerOpen = ref(false)
 
 // 路由变化关抽屉（点导航项后不残留）
-watch(() => route.path, () => (drawerOpen.value = false))
+watch(() => route.fullPath, () => (drawerOpen.value = false))
 </script>
 
 <template>
@@ -28,20 +28,19 @@ watch(() => route.path, () => (drawerOpen.value = false))
         :aria-expanded="drawerOpen"
         @click="drawerOpen = true"
       >
-        <span aria-hidden="true">☰</span>
+        <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+          <path d="M3 5h14M3 10h14M3 15h14" />
+        </svg>
       </button>
 
       <RouterLink to="/me" class="pch-header__brand" aria-label="PCHSystem 首页">
-        <BrandLogo :height="26" />
+        <BrandLogo :height="32" />
       </RouterLink>
 
       <AppNav v-if="auth.isAuthenticated" class="pch-header__nav" />
       <span v-else class="pch-header__spacer" />
 
       <div class="pch-header__tail">
-        <span class="pch-header__version" :title="`前端版本 ${APP_VERSION}`">
-          v{{ APP_VERSION }}
-        </span>
         <UserMenu />
       </div>
     </div>
@@ -52,10 +51,15 @@ watch(() => route.path, () => (drawerOpen.value = false))
       direction="ltr"
       size="264px"
       :with-header="false"
+      title="站点导航"
+      append-to-body
       class="pch-drawer"
     >
       <div class="pch-drawer__head">
-        <BrandLogo :height="24" />
+        <BrandLogo :height="28" />
+        <button type="button" class="pch-burger" aria-label="关闭导航" @click="drawerOpen = false">
+          <el-icon :size="18" aria-hidden="true"><Close /></el-icon>
+        </button>
       </div>
       <AppNav vertical @navigate="drawerOpen = false" />
     </el-drawer>
@@ -75,10 +79,10 @@ watch(() => route.path, () => (drawerOpen.value = false))
   display: flex;
   align-items: center;
   gap: var(--pch-space-3);
-  height: var(--pch-header-h);
+  height: calc(var(--pch-header-h) - 1px);
   max-width: var(--pch-content-max);
   margin: 0 auto;
-  padding: 0 var(--pch-space-4);
+  padding: 0 var(--pch-page-gutter);
 }
 
 .pch-header__brand {
@@ -108,19 +112,12 @@ watch(() => route.path, () => (drawerOpen.value = false))
   margin-left: auto;
 }
 
-.pch-header__version {
-  font-family: var(--pch-font-mono);
-  font-size: var(--pch-text-2xs);
-  font-variant-numeric: tabular-nums;
-  color: var(--pch-text-muted);
-}
-
 .pch-burger {
   display: none;
-  width: 32px;
-  height: 32px;
+  width: 40px;
+  height: 40px;
   padding: 0;
-  border: 1px solid var(--pch-hairline);
+  border: 0;
   border-radius: var(--pch-radius-md);
   background-color: transparent;
   color: var(--pch-text);
@@ -128,14 +125,17 @@ watch(() => route.path, () => (drawerOpen.value = false))
 }
 
 .pch-drawer__head {
-  padding: var(--pch-space-3) var(--pch-space-3) var(--pch-space-4);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 16px;
   border-bottom: 1px solid var(--pch-hairline);
   margin-bottom: var(--pch-space-3);
 }
 
 @media (max-width: 1024px) {
   .pch-header__inner {
-    padding: 0 var(--pch-space-3);
+    padding-inline: var(--pch-page-gutter);
     gap: var(--pch-space-2);
   }
 
@@ -149,8 +149,16 @@ watch(() => route.path, () => (drawerOpen.value = false))
     display: none;
   }
 
-  .pch-header__version {
-    display: none;
+  .pch-header__brand :deep(img) {
+    width: 116px;
+    height: auto;
   }
+
+  .pch-burger {
+    margin-left: -8px;
+  }
+}
+@media (max-width: 360px) {
+  .pch-header__brand :deep(img) { width: 112px; }
 }
 </style>

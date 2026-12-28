@@ -49,6 +49,8 @@ const playerSearchLoading = ref(false)
 const since = ref<Date>()
 const until = ref<Date>()
 const limit = ref<number>(50)
+const appliedFilters = ref<{ player_uuid?: string; since?: string; until?: string }>({})
+const hasFilters = computed(() => Object.values(appliedFilters.value).some(Boolean))
 
 const page = ref(1)
 const entries = ref<ScoreLedgerEntry[]>([])
@@ -56,30 +58,46 @@ const total = ref(0)
 const loading = ref(false)
 const loadError = ref('')
 const isFirstLoad = ref(true)
+let ledgerRequest = 0
 
 async function load(): Promise<void> {
+  const request = ++ledgerRequest
   loading.value = true
   try {
     const data = await fetchLedger({
-      player_uuid: filterPlayerUuid.value || undefined,
-      since: since.value ? since.value.toISOString() : undefined,
-      until: until.value ? until.value.toISOString() : undefined, // 后端开区间上界（<）
+      ...appliedFilters.value,
       page: page.value,
       limit: limit.value,
     })
+    if (request !== ledgerRequest) return
     entries.value = data.items
     total.value = data.total
     loadError.value = ''
   } catch (e: unknown) {
+    if (request !== ledgerRequest) return
     loadError.value = extractApiError(e) ?? '加载积分流水失败'
-    notifyErr(e, '加载积分流水失败')
   } finally {
-    loading.value = false
-    isFirstLoad.value = false
+    if (request === ledgerRequest) {
+      loading.value = false
+      isFirstLoad.value = false
+    }
   }
 }
 
 function onQuery(): void {
+  if (since.value && until.value && since.value >= until.value) {
+    notifyWarn('截止时间须晚于起始时间')
+    return
+  }
+  appliedFilters.value = {
+    player_uuid: filterPlayerUuid.value || undefined,
+    since: since.value?.toISOString(),
+    until: until.value?.toISOString(),
+  }
+  onPageSizeChange()
+}
+
+function onPageSizeChange(): void {
   page.value = 1
   void load()
 }
@@ -184,6 +202,7 @@ async function onAdjustSearchPlayers(q: string): Promise<void> {
 }
 
 async function onAdjustSubmit(): Promise<void> {
+  if (submitting.value) return
   if (!adjustForm.player_uuid) {
     notifyWarn('请选择玩家')
     return
@@ -200,24 +219,23 @@ async function onAdjustSubmit(): Promise<void> {
   const debit = isDebitReason.value
   const allow_overdraft = debit && adjustForm.allow_overdraft
   const action = `${debit ? '扣除' : '增加'} ${amount} 积分`
-  const confirmed = await confirmAction({
-    title: '核对积分变动',
-    message: [
-      `玩家　${name}`,
-      `变动　${action}（${REASON_LABEL[reason]}）`,
-      `项目　${sheet_id ? '#' + sheet_id : '未关联'}`,
-      `站内通知　${notify ? '发送' : '不发送'}`,
-      debit && (allow_overdraft ? '允许透支，余额可能变成负数' : '余额不足时不扣除'),
-      note && `备注　${note}`,
-      '入账后将永久保留这条流水',
-    ].filter(Boolean).join('\n'),
-    confirmText: action,
-    danger: debit,
-  })
-  if (!confirmed) return
-
   submitting.value = true
   try {
+    const confirmed = await confirmAction({
+      title: '核对积分变动',
+      message: [
+        `玩家　${name}`,
+        `变动　${action}（${REASON_LABEL[reason]}）`,
+        `项目　${sheet_id ? '#' + sheet_id : '未关联'}`,
+        `站内通知　${notify ? '发送' : '不发送'}`,
+        debit && (allow_overdraft ? '允许透支，余额可能变成负数' : '余额不足时不扣除'),
+        note && `备注　${note}`,
+        '入账后将永久保留这条流水',
+      ].filter(Boolean).join('\n'),
+      confirmText: action,
+      danger: debit,
+    })
+    if (!confirmed) return
     const result = await adminAdjust({
       items: [{
         player_uuid, amount, reason, sheet_id: sheet_id ?? null,
@@ -259,73 +277,63 @@ onMounted(load)
 
   <el-tabs v-model="activeTab">
     <el-tab-pane label="积分流水" name="ledger">
-      <el-card class="pch-scoring__filters">
-        <el-form inline @submit.prevent="onQuery">
-          <el-form-item label="玩家">
-            <el-select
-              v-model="filterPlayerUuid"
-              filterable
-              remote
-              clearable
-              placeholder="玩家名 / 昵称联想"
-              :remote-method="onSearchPlayers"
-              :loading="playerSearchLoading"
-              class="pch-scoring__player-select"
-            >
-              <el-option
-                v-for="p in playerOptions"
-                :key="p.player_uuid"
-                :value="p.player_uuid"
-                :label="playerLabel(p)"
-              />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="起始">
-            <el-date-picker v-model="since" type="datetime" placeholder="含此时刻起" />
-          </el-form-item>
-          <el-form-item label="截止">
-            <el-date-picker v-model="until" type="datetime" placeholder="到此时刻前（不含）" />
-          </el-form-item>
-          <el-form-item label="每页">
-            <el-select v-model="limit" class="pch-scoring__limit-select">
-              <el-option v-for="n in LIMIT_OPTIONS" :key="n" :value="n" :label="`${n} 条`" />
-            </el-select>
-          </el-form-item>
-          <el-form-item>
-            <el-button type="primary" @click="onQuery">查询</el-button>
-            <el-button @click="onReset">重置</el-button>
-          </el-form-item>
-        </el-form>
-      </el-card>
+      <el-form label-position="top" class="ledger-filters" @submit.prevent="onQuery">
+        <el-form-item label="玩家" class="player-filter">
+          <el-select
+            v-model="filterPlayerUuid"
+            filterable remote clearable placeholder="搜索玩家名或昵称"
+            :remote-method="onSearchPlayers" :loading="playerSearchLoading"
+          >
+            <el-option
+              v-for="p in playerOptions"
+              :key="p.player_uuid" :value="p.player_uuid" :label="playerLabel(p)"
+            />
+          </el-select>
+        </el-form-item>
+        <details class="date-filter">
+          <summary>时间筛选<span v-if="since || until" class="pch-note">（已选）</span></summary>
+          <div class="date-fields">
+            <el-form-item label="起始（含）">
+              <el-date-picker v-model="since" type="datetime" placeholder="选择起始时间" />
+            </el-form-item>
+            <el-form-item label="截止（不含）">
+              <el-date-picker v-model="until" type="datetime" placeholder="选择截止时间" />
+            </el-form-item>
+          </div>
+        </details>
+        <div class="filter-actions">
+          <el-button text v-if="hasFilters || filterPlayerUuid || since || until || limit !== 50" @click="onReset">重置</el-button>
+          <el-button native-type="submit" :loading="loading">查询</el-button>
+        </div>
+      </el-form>
 
-      <el-card>
-        <el-skeleton v-if="isFirstLoad" :rows="6" animated />
+      <el-skeleton v-if="isFirstLoad" :rows="6" animated />
 
-        <ErrorState
-          v-else-if="loadError && entries.length === 0"
-          :message="loadError"
-          @retry="load"
-        />
+      <ErrorState v-else-if="loadError" :message="loadError" @retry="load" />
 
-        <EmptyState
-          v-else-if="entries.length === 0"
-          with-mark
-          title="暂无积分流水"
-          hint="请检查玩家和时间筛选条件"
-        />
+      <EmptyState
+        v-else-if="entries.length === 0"
+        class="ledger-empty"
+        :title="hasFilters ? '没有符合条件的流水' : '暂无积分流水'"
+      />
 
-        <ScoreLedgerTable v-else v-loading="loading" :entries="entries" />
-
-        <el-pagination
-          v-if="total > 0"
-          v-model:current-page="page"
-          class="pch-scoring__pager"
-          :layout="compact ? 'prev, pager, next' : 'total, prev, pager, next, jumper'" :pager-count="5" :size="compact ? 'small' : 'default'"
-          :total="total"
-          :page-size="limit"
-          @current-change="load"
-        />
-      </el-card>
+      <template v-else>
+        <div v-loading="loading" class="ledger-table">
+          <ScoreLedgerTable :entries="entries" />
+        </div>
+        <div class="ledger-footer">
+          <span v-if="compact" class="pch-note footer-count">共 {{ total }} 笔</span>
+          <el-select aria-label="每页流水数" v-model="limit" class="ledger-limit" @change="onPageSizeChange">
+            <el-option v-for="n in LIMIT_OPTIONS" :key="n" :value="n" :label="n + ' 笔/页'" />
+          </el-select>
+          <el-pagination
+            v-model:current-page="page"
+            :layout="compact ? 'prev, pager, next' : 'total, prev, pager, next, jumper'"
+            :pager-count="5" :size="compact ? 'small' : 'default'"
+            :total="total" :page-size="limit" @current-change="load"
+          />
+        </div>
+      </template>
     </el-tab-pane>
 
     <el-tab-pane label="玩家积分" name="balances" lazy>
@@ -333,15 +341,18 @@ onMounted(load)
     </el-tab-pane>
   </el-tabs>
 
-  <el-dialog v-model="adjustVisible" title="调整积分" width="min(480px, calc(100vw - 32px))">
-    <el-form :label-position="compact ? 'top' : 'right'" label-width="88px" class="adjust-form" @submit.prevent="onAdjustSubmit">
+  <el-dialog
+    v-model="adjustVisible" title="调整积分" width="min(480px, calc(100vw - 32px))"
+    :show-close="!submitting" :close-on-press-escape="!submitting" :close-on-click-modal="!submitting"
+  >
+    <el-form :label-position="compact ? 'top' : 'right'" label-width="88px" class="adjust-form" :disabled="submitting" @submit.prevent="onAdjustSubmit">
       <el-form-item label="玩家" required>
         <el-select
           v-model="adjustForm.player_uuid"
           filterable
           remote
           clearable
-          placeholder="输入玩家名联想"
+          placeholder="搜索玩家名或昵称"
           :remote-method="onAdjustSearchPlayers"
           :loading="adjustSearchLoading"
           class="pch-scoring__full"
@@ -372,25 +383,23 @@ onMounted(load)
           :step="1"
           class="pch-scoring__full"
         />
+        <span v-if="amountPreview" class="pch-scoring__preview" role="status">{{ amountPreview }}</span>
       </el-form-item>
-      <el-form-item v-if="amountPreview" label="预览">
-        <span class="pch-scoring__preview">{{ amountPreview }}</span>
-      </el-form-item>
-      <el-form-item label="关联项目">
+      <el-form-item label="关联项目（可选）">
         <el-input-number
           v-model="adjustForm.sheet_id"
           :min="1"
           :step="1"
-          placeholder="项目编号（可选）"
+          placeholder="项目编号"
           class="pch-scoring__full"
         />
       </el-form-item>
-      <el-form-item label="备注">
+      <el-form-item label="备注（可选）">
         <el-input
           v-model="adjustForm.note"
           maxlength="200"
           show-word-limit
-          placeholder="审计备注，如：误发回收"
+          placeholder="例如，回收误发积分"
         />
       </el-form-item>
       <el-form-item label="站内通知">
@@ -404,7 +413,7 @@ onMounted(load)
       </el-form-item>
     </el-form>
     <template #footer>
-      <el-button @click="adjustVisible = false">取消</el-button>
+      <el-button :disabled="submitting" @click="adjustVisible = false">取消</el-button>
       <el-button type="primary" :loading="submitting" @click="onAdjustSubmit">
         核对调整
       </el-button>
@@ -413,48 +422,49 @@ onMounted(load)
 </template>
 
 <style scoped>
-.pch-scoring__filters {
-  margin-bottom: var(--pch-space-4);
+.ledger-filters {
+  padding: 12px 0;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--pch-hairline);
 }
-
-.pch-scoring__player-select {
-  width: 240px;
+.ledger-filters, .date-fields, .filter-actions, .ledger-footer {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: end;
 }
-
-.pch-scoring__limit-select {
-  width: 110px;
-}
-
-.pch-scoring__full {
-  width: 100%;
-}
-
+.ledger-filters .el-form-item { margin: 0; }
+.player-filter { width: min(100%, 280px); }
+.filter-actions { gap: 4px; }
+.filter-actions .el-button { margin: 0; }
+.date-filter summary { cursor: pointer; min-height: 36px; padding: 8px 0; width: fit-content; }
+.date-fields :deep(.el-input) { width: 100%; }
+.date-fields .el-form-item { max-width: 100%; width: 224px; }
+.ledger-filters ~ .ledger-empty { padding-block: 24px; }
+.ledger-table { min-width: 0; overflow-x: auto; }
+.ledger-footer { justify-content: end; align-items: center; margin-top: 16px; }
+.ledger-limit { width: 108px; }
+.footer-count { margin-right: auto; }
+.pch-scoring__full { width: 100%; }
 .pch-scoring__preview {
+  line-height: 1.5;
   color: var(--pch-text-muted);
-  font-family: var(--pch-font-mono);
+  font-variant-numeric: tabular-nums;
   font-size: var(--pch-text-sm);
 }
-
 .pch-scoring__overdraft {
   display: flex;
   align-items: center;
-  gap: var(--pch-space-2);
+  gap: 8px;
   color: var(--pch-text-muted);
   font-size: var(--pch-text-xs);
+  line-height: 1.5;
 }
-
-.pch-scoring__pager {
-  margin-top: var(--pch-space-4);
-  justify-content: flex-end;
-}
-
 @media (max-width: 640px) {
-  .pch-scoring__filters :deep(.el-form-item) { display: flex; margin: 0 0 12px; }
-  .pch-scoring__filters :deep(.el-form-item:last-child) { margin: 0; }
-  .pch-scoring__filters :deep(.el-form-item__content) { min-width: 0; }
-  .pch-scoring__filters :deep(.el-input), .pch-scoring__player-select { width: 100%; }
+  .player-filter, .date-filter[open] { width: 100%; }
+  .filter-actions { margin-inline-start: auto; }
+  .ledger-footer .el-pagination { flex-basis: 100%; justify-content: center; }
   .adjust-form :deep(.el-form-item) { margin-bottom: 12px; }
   .adjust-form :deep(.el-form-item__label) { margin-bottom: 4px; }
-  .pch-scoring__pager { justify-content: center; }
 }
 </style>

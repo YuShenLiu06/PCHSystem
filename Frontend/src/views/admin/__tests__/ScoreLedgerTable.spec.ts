@@ -8,10 +8,6 @@ import { ElTableColumnStub, ElTableStub } from './elTableStubs'
 const globalStubs = {
   ElTable: ElTableStub,
   ElTableColumn: ElTableColumnStub,
-  ElTag: {
-    props: ['type'],
-    template: '<span class="stub-tag" :data-type="type"><slot /></span>',
-  },
 }
 
 function makeEntry(overrides: Partial<ScoreLedgerEntry>): ScoreLedgerEntry {
@@ -50,21 +46,21 @@ describe('ScoreLedgerTable', () => {
     expect(text).not.toContain('manual_adj')
   })
 
-  test('备注为空显示 —，delta 正数带 + 前缀且 tag 为 success', () => {
+  test('备注为空显示 —，delta 正数带 + 前缀和强调色', () => {
     const wrapper = mountTable([makeEntry({ delta: '3.00', note: null })])
     const text = wrapper.text()
     expect(text).toContain('—') // 备注空回退
     expect(text).toContain('+3.00') // 正数前缀
-    expect(wrapper.find('.stub-tag').attributes('data-type')).toBe('success')
+    expect(wrapper.get('.delta').classes()).toContain('pch-text-accent')
   })
 
-  test('delta 负数原样显示（不加 + 前缀）且 tag 为 danger，备注正常透出', () => {
+  test('delta 负数原样显示并标记为危险色，备注正常透出', () => {
     const wrapper = mountTable([makeEntry({ delta: '-3.00', note: '误发回收' })])
     const text = wrapper.text()
     expect(text).toContain('-3.00')
     expect(text).not.toContain('+-3.00')
     expect(text).toContain('误发回收')
-    expect(wrapper.find('.stub-tag').attributes('data-type')).toBe('danger')
+    expect(wrapper.get('.delta').classes()).toContain('pch-text-danger')
   })
 
   test('REASON_LABEL 命名导出全集（供 ScoringAdmin 选项等下游复用）', () => {

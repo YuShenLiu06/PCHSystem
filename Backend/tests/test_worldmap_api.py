@@ -1,21 +1,27 @@
 """全服世界地图 API 与服务端 Anvil 渲染端到端集成测试。"""
 from __future__ import annotations
 
+import asyncio
 import io
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from httpx import AsyncClient
 from PIL import Image
-from sqlalchemy import update
+from pydantic import ValidationError
+from sqlalchemy import event, update
 
 from app.core.config import get_settings
-from app.core.db import async_session_factory
+from app.core.db import async_session_factory, engine
 from app.core.jwt import create_access_token
 from app.models.user import Player, WebAccount
+from app.models.worldmap import MapTile
+from app.repositories import worldmap_repo
+from app.schemas.worldmap import RegisteredEndpoint
 from app.services.admin_account_service import sync_admin_account
 from app.services.worldmap.service import run_render_cycle
 from tests.conftest import seed_player_with_account
@@ -56,6 +62,20 @@ def _write_test_world(
 
 def _waypoint_version(waypoint: dict) -> dict[str, str]:
     return {"If-Match": f'"{waypoint["content_hash"]}"'}
+
+
+@contextmanager
+def _capture_sql():
+    queries = []
+
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement.lower())
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record_sql)
+    try:
+        yield queries
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record_sql)
 
 
 @pytest.mark.asyncio
@@ -509,6 +529,48 @@ async def test_web_waypoint_resolves_map_surface_before_sync(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("tiles", "waypoints"), [
+    (True, True), (True, False), (False, True), (False, False),
+])
+async def test_manifest_skips_disabled_queries(client: AsyncClient, tiles: bool, waypoints: bool):
+    _, token = await seed_player_with_account("Alice")
+    headers = {"Authorization": token}
+    async with async_session_factory() as session:
+        dim = await worldmap_repo.get_or_create_dimension(session, "minecraft:overworld")
+        revision = await worldmap_repo.bump_dimension_revision(session, dim.id)
+        session.add(MapTile(
+            dimension_id=dim.id, z=0, tx=0, ty=0, revision=revision,
+            file_path="tiles/test.png", content_hash="1234567890abcdef",
+        ))
+        await session.commit()
+    published = await client.post(
+        "/v1/map/waypoints/sync", headers=headers,
+        json={"upserts": [{"visibility": "personal", "name": "家", "x": 0, "z": 0}]},
+    )
+    assert published.status_code == 200
+    head = published.json()["head_revision"]
+    assert head > revision
+    params = {"waypoint_snapshot": True}
+    if not tiles:
+        params["include_tiles"] = False
+    if not waypoints:
+        params["include_waypoints"] = False
+    with _capture_sql() as queries:
+        response = await client.get("/v1/map/sync/manifest", headers=headers, params=params)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["head_revision"] == head
+    assert body["waypoint_snapshot"] is waypoints
+    assert len(body["changed_tiles"]) == int(tiles)
+    assert len(body["changed_waypoints"]) == int(waypoints)
+    sql = "\n".join(queries)
+    assert ("worldmap.tiles" in sql) is tiles
+    assert ("worldmap.waypoints" in sql) is waypoints
+    assert ("worldmap.waypoint_subscriptions" in sql) is waypoints
+    assert "worldmap.tile_versions" not in sql
+
+
+@pytest.mark.asyncio
 async def test_waypoint_snapshot_omits_withdrawn_and_deleted_points(client: AsyncClient):
     _, alice_auth = await seed_player_with_account("Alice")
     _, bob_auth = await seed_player_with_account("Bob")
@@ -740,6 +802,163 @@ async def test_worldmap_settings_fixed_interval_update(client: AsyncClient):
     assert r2.status_code == 200
     assert r2.json()["refresh_interval_seconds"] == 120
     assert r2.json()["auto_render_enabled"] is False
+
+
+_DIRECTORY = "/v1/map/sync/servers"
+_SETTINGS = "/v1/map/settings"
+
+
+def _main_server(*endpoints: dict) -> dict:
+    return {"map_id": "main", "kind": "survival", "enabled": True, "endpoints": list(endpoints)}
+
+
+def _directory_patch(*servers: dict) -> dict:
+    return {"server_directory": {"servers": list(servers)}}
+
+
+@pytest.mark.parametrize("endpoint", [
+    {"host": "play.example", "port": invalid}
+    for invalid in (0, -1, 65536, None, True, "25565", 25565.0)
+] + [
+    {"host": invalid}
+    for invalid in (
+        "", "*.example", "host:25565", "https://play.example", "play.example/path",
+        "user@play.example", "play.example..", "bad-.example", "bad host", "host\n",
+        "127.1", "192.0.2.256", "192.0.02.1", "[::1]:25565", "fe80::1%eth0",
+    )
+])
+def test_server_directory_rejects_ambiguous_addresses(endpoint: dict):
+    with pytest.raises(ValidationError):
+        RegisteredEndpoint.model_validate(endpoint)
+
+
+@pytest.mark.asyncio
+async def test_server_directory_auth_and_empty_default(client: AsyncClient):
+    player_uuid, token = await seed_player_with_account("Alice")
+    player = {"Authorization": token}
+    proxy = {"X-Service-Token": get_settings().mcdr_service_token, "X-Player-UUID": str(player_uuid)}
+    for headers in ({}, proxy, {**proxy, "Authorization": "Bearer invalid"}):
+        assert (await client.get(_DIRECTORY, headers=headers)).status_code == 401
+    for headers, status in ((player, 403), (proxy, 401)):
+        denied = await client.patch(_SETTINGS, headers=headers, json=_directory_patch())
+        assert denied.status_code == status
+    response = await client.get(_DIRECTORY, headers=player)
+    assert response.json() == {"revision": 0, "ttl_seconds": 300, "servers": []}
+    assert response.headers["Cache-Control"] == "private, no-store"
+    async with async_session_factory() as session:
+        await session.execute(
+            update(Player).where(Player.uuid == player_uuid).values(whitelist_state="removed")
+        )
+        await session.commit()
+    assert (await client.get(_DIRECTORY, headers=player)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_server_directory_visibility_and_revocation(client: AsyncClient):
+    admin_uuid, admin_auth = await seed_player_with_account("Admin", role="admin")
+    _, user_auth = await seed_player_with_account("Alice")
+    admin = {"Authorization": admin_auth}
+    user = {"Authorization": user_auth}
+    proxy = {"X-Service-Token": get_settings().mcdr_service_token, "X-Player-UUID": str(admin_uuid)}
+    main = _main_server(
+        {"host": "PLAY.Example."},
+        {"host": "play.example", "port": 30123},
+        {"host": "192.0.2.1", "port": 1},
+        {"host": "[2001:db8:0::1]", "port": 65535},
+        {"host": "mixed.example", "shared_proxy": True},
+    )
+    creative = {"map_id": "creative-01", "kind": "creative", "endpoints": [{"host": "build.example"}]}
+    r = await client.patch(_SETTINGS, headers=admin, json=_directory_patch(main, creative))
+    assert r.status_code == 200
+    saved = r.json()["server_directory"]
+    assert saved["revision"] == 1
+    assert saved["servers"][0]["endpoints"][-1]["shared_proxy"] is True
+    assert saved["servers"][1]["enabled"] is False
+    settings = await client.get(_SETTINGS, headers=admin)
+    assert settings.json()["settings"]["server_directory"] == saved
+    assert "no-store" in settings.headers["Cache-Control"]
+    for headers in (user, proxy):
+        public = await client.get(_SETTINGS, headers=headers)
+        assert public.status_code == 200 and "server_directory" not in public.json()["settings"]
+    worlds = await client.get("/v1/map/worlds", headers=admin)
+    assert "server_directory" not in worlds.json()["settings"]
+
+    changed = await client.patch(_SETTINGS, headers=admin, json={"sync_enabled": False})
+    assert changed.json()["server_directory"] == saved
+    with _capture_sql() as queries:
+        response = await client.get(_DIRECTORY, headers=user)
+    assert len([sql for sql in queries if "system.settings" in sql]) == 1
+    assert not any("worldmap." in sql for sql in queries)
+    assert response.json() == {
+        "revision": 1, "ttl_seconds": 300,
+        "servers": [{
+            "map_id": "main", "kind": "survival",
+            "endpoints": [
+                {"host": "play.example", "port": 25565},
+                {"host": "play.example", "port": 30123},
+                {"host": "192.0.2.1", "port": 1},
+                {"host": "2001:db8::1", "port": 65535},
+            ],
+        }],
+    }
+    assert (await client.get(_DIRECTORY, headers=admin)).json() == response.json()
+    mixed = _main_server({"host": "mixed.example", "shared_proxy": True})
+    for revision, replacement in enumerate((
+        _directory_patch(mixed, creative),
+        _directory_patch({**main, "enabled": False}),
+        _directory_patch(),
+    ), start=2):
+        assert (await client.patch(_SETTINGS, headers=admin, json=replacement)).status_code == 200
+        current = await client.get(_DIRECTORY, headers=user)
+        assert current.json() == {"revision": revision, "ttl_seconds": 300, "servers": []}
+
+
+@pytest.mark.asyncio
+async def test_server_directory_validates_whole_patch(client: AsyncClient):
+    _, owner_auth = await seed_player_with_account("Owner", role="owner")
+    owner = {"Authorization": owner_auth}
+    main = _main_server({"host": "play.example"})
+    saved = await client.patch(_SETTINGS, headers=owner, json=_directory_patch(main))
+    assert saved.status_code == 200
+    duplicate = {"host": "PLAY.EXAMPLE.", "port": 25565}
+    other = {"map_id": "creative-01", "kind": "creative", "endpoints": [duplicate]}
+    for invalid in (
+        _directory_patch(main, other),
+        _directory_patch(main, _main_server({"host": "relay.example"})),
+        _directory_patch(_main_server({"host": "play.example"}, duplicate)),
+        _directory_patch(_main_server({"host": "[::1]"}, {"host": "0:0:0:0:0:0:0:1"})),
+        _directory_patch(_main_server({**duplicate, "shared_proxy": True}), other),
+        _directory_patch({**other, "enabled": True}),
+        _directory_patch({**main, "kind": "creative"}),
+        _directory_patch({**main, "map_id": "another"}),
+        _directory_patch(_main_server({"host": "play.example", "port": 0})),
+        _directory_patch(_main_server({"host": "[::ffff:192.0.2.19]"})),
+        _directory_patch(_main_server({"host": "::ffff:c000:213"})),
+        _directory_patch({**main, "world_root": "/private"}),
+        {"server_directory": {"servers": [], "revision": 22}},
+    ):
+        r = await client.patch(_SETTINGS, headers=owner, json={**invalid, "sync_enabled": False})
+        assert r.status_code == 422
+    current = await client.get(_SETTINGS, headers=owner)
+    assert current.json()["settings"] == saved.json()
+
+
+@pytest.mark.asyncio
+async def test_server_directory_concurrent_first_write(client: AsyncClient):
+    _, admin_auth = await seed_player_with_account("Admin", role="admin")
+    admin = {"Authorization": admin_auth}
+    results = await asyncio.gather(*(
+        client.patch(
+            _SETTINGS, headers=admin,
+            json=_directory_patch(_main_server({"host": f"line{i}.example"})),
+        )
+        for i in range(4)
+    ))
+    assert all(r.status_code == 200 for r in results)
+    by_revision = {r.json()["server_directory"]["revision"]: r.json() for r in results}
+    assert sorted(by_revision) == [1, 2, 3, 4]
+    final = await client.get(_SETTINGS, headers=admin)
+    assert final.json()["settings"] == by_revision[4]
 
 
 @pytest.mark.asyncio

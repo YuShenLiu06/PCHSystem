@@ -1,4 +1,5 @@
 import { defineStore } from 'pinia'
+import { useSheetStore } from './sheet'
 import type { AccountBrief, PlayerBrief } from '../api/identity'
 
 interface AuthState {
@@ -28,14 +29,19 @@ export const useAuthStore = defineStore('auth', {
     ) {
       this.accessToken = tokens.access_token
       this.refreshToken = tokens.refresh_token
-      this.player = player
-      this.account = account
       localStorage.setItem('access_token', this.accessToken)
       localStorage.setItem('refresh_token', this.refreshToken)
+      this.set_identity(player, account)
+    },
+    set_identity(player: PlayerBrief | null, account: AccountBrief) {
+      if (this.account?.id !== account.id || this.player?.uuid !== player?.uuid) useSheetStore().$reset()
+      this.player = player
+      this.account = account
       localStorage.setItem('player', JSON.stringify(player))
       localStorage.setItem('account', JSON.stringify(account))
     },
     clear() {
+      useSheetStore().$reset()
       this.accessToken = ''
       this.refreshToken = ''
       this.player = null

@@ -4,9 +4,10 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 WaypointVisibility = Literal["public", "personal", "shared"]
 TileTriggerReason = Literal["scheduled", "manual", "client_sync", "rollback"]
@@ -27,6 +28,83 @@ def normalize_dimension_key(raw: str) -> str:
     return cleaned
 
 
+class SyncServerEndpoint(BaseModel):
+    host: str
+    port: int
+
+
+class RegisteredEndpoint(SyncServerEndpoint, extra="forbid"):
+    port: int = Field(default=25565, strict=True, ge=1, le=65535)
+    shared_proxy: StrictBool = False
+
+    @field_validator("host")
+    @classmethod
+    def normalize_host(cls, host: str) -> str:
+        if not host.isascii() or "%" in host:
+            raise ValueError("请使用 ASCII 域名或不含区域标识的 IP")
+        if ":" in host:
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            address = IPv6Address(host)
+            if address.ipv4_mapped is not None:
+                raise ValueError("请直接登记 IPv4 地址，不支持映射到 IPv6 的写法")
+            return str(address)
+        host = host.lower().removesuffix(".")
+        if re.fullmatch(r"[0-9.]+", host):
+            return str(IPv4Address(host))
+        if len(host) > 253 or any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        ):
+            raise ValueError("游戏入口的主机名无效")
+        return host
+
+
+class RegisteredServer(BaseModel, extra="forbid"):
+    map_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    kind: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,31}$")
+    enabled: StrictBool = False
+    endpoints: list[RegisteredEndpoint] = Field(min_length=1, max_length=128)
+
+
+class ServerDirectoryUpdate(BaseModel, extra="forbid"):
+    servers: list[RegisteredServer] = Field(max_length=64)
+
+    @field_validator("servers")
+    @classmethod
+    def validate_servers(cls, servers: list[RegisteredServer]) -> list[RegisteredServer]:
+        map_ids: set[str] = set()
+        reserved_addresses: set[tuple[str, int]] = set()
+        for server in servers:
+            if server.map_id in map_ids:
+                raise ValueError("同一地图的线路请合并登记")
+            map_ids.add(server.map_id)
+            if server.enabled and (server.map_id, server.kind) != ("main", "survival"):
+                raise ValueError("当前仅支持启用 main 生存地图")
+            for endpoint in server.endpoints:
+                key = endpoint.host, endpoint.port
+                if key in reserved_addresses:
+                    raise ValueError("游戏入口重复或跨地图冲突")
+                reserved_addresses.add(key)
+        return servers
+
+
+class ServerDirectory(ServerDirectoryUpdate):
+    revision: int = Field(strict=True, ge=0)
+
+
+class SyncServer(BaseModel):
+    map_id: Literal["main"]
+    kind: Literal["survival"]
+    endpoints: list[SyncServerEndpoint]
+
+
+class SyncServerDirectory(BaseModel):
+    revision: int
+    ttl_seconds: int
+    servers: list[SyncServer]
+
+
 class WorldMapSettings(BaseModel):
     sync_enabled: bool = True
     auto_render_enabled: bool = True
@@ -38,6 +116,9 @@ class WorldMapSettings(BaseModel):
     gc_interval_hours: int = Field(default=24, ge=1, le=720)
     render_engine: RenderEngine = "auto"
     rust_renderer_available: bool = False
+    server_directory: ServerDirectory | None = Field(
+        default=None, exclude_if=lambda value: value is None, description="仅管理员 JWT 可见"
+    )
 
 
 class WorldMapSettingsUpdate(BaseModel):
@@ -50,6 +131,7 @@ class WorldMapSettingsUpdate(BaseModel):
     version_retention_days: Optional[int] = Field(default=None, ge=1, le=3650)
     gc_interval_hours: Optional[int] = Field(default=None, ge=1, le=720)
     render_engine: Optional[RenderEngine] = None
+    server_directory: ServerDirectoryUpdate | None = None
 
 
 class WorldMapStorageStats(BaseModel):

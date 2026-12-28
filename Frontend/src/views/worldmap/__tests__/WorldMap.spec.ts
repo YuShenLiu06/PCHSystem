@@ -174,29 +174,137 @@ describe('WorldMap mobile & desktop layout behavior', () => {
 
     // Mobile default: sidebar collapsed so map occupies the viewport
     expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="btn-mobile-sidebar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="btn-sidebar"]').exists()).toBe(true)
 
     // Floating tools menu exposes grid, refresh, and admin actions
-    await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
-    expect(wrapper.find('[data-testid="worldmap-mobile-tools"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="btn-mobile-grid"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="btn-mobile-refresh"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="btn-mobile-render-now"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="btn-mobile-settings"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    expect(wrapper.find('[data-testid="worldmap-tools"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="btn-grid"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="btn-refresh"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="btn-render-now"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="btn-map-settings"]').exists()).toBe(true)
 
     // Open mobile bottom sheet and tap a waypoint -> auto-closes sheet to show map
-    await wrapper.get('[data-testid="btn-mobile-sidebar"]').trigger('click')
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
     expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="wp-item-public"]').trigger('click')
+    await wrapper.get('[data-testid="wp-item-public"] .wm-card__title').trigger('click')
     expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(false)
   })
 
-  it('keeps sidebar open by default on desktop and supports zoom controls', async () => {
+  it('手机侧栏可分别重试首次读取失败的标点和版本', async () => {
+    stubMatchMedia(true)
+    vi.mocked(api.listWaypoints).mockRejectedValueOnce(new Error('标点请求失败'))
+    vi.mocked(api.listTileVersions).mockRejectedValueOnce(new Error('版本请求失败'))
+    const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
+    await flushPromises()
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
+    const sidebar = wrapper.get('[data-testid="worldmap-sidebar"]')
+    expect(wrapper.get('.wm-stage').attributes()).toHaveProperty('inert')
+    expect(sidebar.text()).toContain('标点加载失败')
+    expect(sidebar.text()).not.toContain('这个维度还没有标点')
+
+    let finishWaypoints!: (points: api.WaypointItem[]) => void
+    vi.mocked(api.listWaypoints).mockReturnValueOnce(new Promise(resolve => { finishWaypoints = resolve }))
+    await sidebar.get('.wm-empty button').trigger('click')
+    expect(sidebar.text()).toContain('正在加载标点')
+    expect(api.listTileVersions).toHaveBeenCalledTimes(1)
+    finishWaypoints([])
+    await flushPromises()
+    expect(sidebar.text()).toContain('这个维度还没有标点')
+
+    await sidebar.get('[data-testid="tab-versions"]').trigger('click')
+    expect(sidebar.text()).toContain('版本加载失败')
+    expect(sidebar.text()).not.toContain('这个维度还没有可预览的版本')
+    let finishVersions!: (items: api.TileVersionEntry[]) => void
+    vi.mocked(api.listTileVersions).mockReturnValueOnce(new Promise(resolve => { finishVersions = resolve }))
+    await sidebar.get('.wm-empty button').trigger('click')
+    expect(sidebar.text()).toContain('正在加载版本')
+    expect(api.listWaypoints).toHaveBeenCalledTimes(2)
+    expect(api.getWorldsOverview).toHaveBeenCalledTimes(1)
+    finishVersions([])
+    await flushPromises()
+    expect(sidebar.text()).toContain('这个维度还没有可预览的版本')
+    wrapper.unmount()
+  })
+
+  it('手机侧栏内可重试首次地图概览请求', async () => {
+    stubMatchMedia(true)
+    vi.mocked(api.getWorldsOverview).mockRejectedValueOnce(new Error('概览请求失败'))
+    const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
+    await flushPromises()
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
+    const sidebar = wrapper.get('[data-testid="worldmap-sidebar"]')
+    expect(sidebar.text()).not.toContain('这个维度还没有标点')
+    expect(api.listWaypoints).not.toHaveBeenCalled()
+    await sidebar.get('.wm-sidebar__map-status button').trigger('click')
+    await flushPromises()
+    expect(sidebar.find('.wm-sidebar__map-status').exists()).toBe(false)
+    expect(sidebar.text()).toContain('主城传送门')
+    wrapper.unmount()
+  })
+
+  it('保留同维度旧结果并提示更新失败，切维度时丢弃旧列表和迟到响应', async () => {
+    stubMatchMedia(true)
+    const version: api.TileVersionEntry = {
+      id: 10, dimension_key: 'minecraft:overworld', z: 0, tx: 0, ty: 0,
+      version_no: 5, revision: 5, file_path: 'tile', content_hash: 'v5',
+      storage_kind: 'full', changed_pixels: null, file_size_bytes: 100, lit_chunk_count: 1,
+      contributor_account_id: null, contributor_name: null, trigger_reason: 'manual',
+      source_timestamp: '2026-12-28T00:00:00Z', note: null, created_at: '2026-12-28T00:00:00Z',
+      is_current: true,
+    }
+    vi.mocked(api.listTileVersions).mockResolvedValueOnce([version])
+    const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
+    await flushPromises()
+
+    let failWaypoints!: (reason: Error) => void
+    let failVersions!: (reason: Error) => void
+    vi.mocked(api.listWaypoints).mockReturnValueOnce(new Promise((_, reject) => { failWaypoints = reject }))
+    vi.mocked(api.listTileVersions).mockReturnValueOnce(new Promise((_, reject) => { failVersions = reject }))
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    await wrapper.get('[data-testid="btn-refresh"]').trigger('click')
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
+    const sidebar = wrapper.get('[data-testid="worldmap-sidebar"]')
+    expect(sidebar.text()).toContain('主城传送门')
+    expect(sidebar.text()).toContain('正在更新标点')
+    failWaypoints(new Error('标点更新失败'))
+    await flushPromises()
+    expect(sidebar.text()).toContain('标点更新失败，显示上次读取结果')
+    expect(sidebar.text()).toContain('主城传送门')
+
+    await sidebar.get('[data-testid="tab-versions"]').trigger('click')
+    expect(sidebar.text()).toContain('正在更新版本')
+    expect(sidebar.get('[data-testid="version-card"]').text()).toContain('v5')
+    failVersions(new Error('版本更新失败'))
+    await flushPromises()
+    expect(sidebar.text()).toContain('版本更新失败，显示上次读取结果')
+    expect(sidebar.get('[data-testid="version-card"]').text()).toContain('v5')
+
+    let resolveOldVersions!: (items: api.TileVersionEntry[]) => void
+    vi.mocked(api.listTileVersions).mockReturnValueOnce(new Promise(resolve => { resolveOldVersions = resolve }))
+    await sidebar.get('.wm-empty button').trigger('click')
+    await sidebar.get('[data-testid="btn-close-sidebar"]').trigger('click')
+
+    vi.mocked(api.listWaypoints).mockResolvedValueOnce([])
+    await wrapper.get('[data-testid="worldmap-dimension"]').setValue('minecraft:the_nether')
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
+    resolveOldVersions([version])
+    await flushPromises()
+    const nextSidebar = wrapper.get('[data-testid="worldmap-sidebar"]')
+    expect(nextSidebar.find('[data-testid="version-card"]').exists()).toBe(false)
+    expect(nextSidebar.text()).toContain('这个维度还没有可预览的版本')
+    await nextSidebar.get('[data-testid="tab-waypoints"]').trigger('click')
+    expect(nextSidebar.text()).not.toContain('主城传送门')
+    expect(nextSidebar.text()).toContain('这个维度还没有标点')
+    wrapper.unmount()
+  })
+
+  it('桌面默认展示地图，标点面板和缩放可按需使用', async () => {
     stubMatchMedia(false)
     const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="btn-zoom-in"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="btn-zoom-out"]').exists()).toBe(true)
 
@@ -205,6 +313,10 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     expect(hudTextAfterZoomIn).toContain('2.80 px/格')
 
     await wrapper.get('[data-testid="btn-zoom-out"]').trigger('click')
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
+    expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="btn-close-sidebar"]').trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('[data-testid="worldmap-sidebar"]').exists()).toBe(false)
     const hudTextAfterZoomOut = wrapper.get('[data-testid="map-lod-hud"]').text()
     expect(hudTextAfterZoomOut).toContain('2.00 px/格')
   })
@@ -219,6 +331,7 @@ describe('WorldMap mobile & desktop layout behavior', () => {
 
   it('可聚焦的标点名定位到地图，色块提供名称和当前状态', async () => {
     const wrapper = await mountAdmin()
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
     await wrapper.get('button[aria-label="定位到标点「主城传送门」"]').trigger('click')
     expect(wrapper.get('[data-testid="map-lod-hud"]').text()).toContain('X: 101')
     await wrapper.get('[data-testid="btn-new-waypoint"]').trigger('click')
@@ -234,6 +347,7 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     const [point] = await api.listWaypoints({})
     vi.mocked(api.listWaypoints).mockResolvedValueOnce([{ ...point, visibility: 'personal' }])
     const wrapper = await mountAdmin()
+    await wrapper.get('[data-testid="btn-sidebar"]').trigger('click')
     const actions = wrapper.findAll('.wm-card__ops button')
     await actions[1].trigger('click')
     await flushPromises()
@@ -265,12 +379,12 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     vi.mocked(api.getMapSettings).mockResolvedValueOnce({ ...snapshot, settings })
     vi.mocked(api.updateMapSettings).mockResolvedValueOnce(settings)
     const wrapper = await mountAdmin()
-    await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
-    await wrapper.get('[data-testid="btn-mobile-settings"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('select.wm-engine-select').exists()).toBe(false)
     await wrapper.get('input[max="3650"]').setValue(7)
-    const save = wrapper.findAll('button').find(b => b.text() === '保存定时与清理设置')
+    const save = wrapper.findAll('button').find(b => b.text() === '保存设置')
     await save!.trigger('click')
     await flushPromises()
     const [payload] = vi.mocked(api.updateMapSettings).mock.calls[0]
@@ -281,8 +395,8 @@ describe('WorldMap mobile & desktop layout behavior', () => {
 
   it('未保存设置、取消确认或服务端规则改变都不执行清理', async () => {
     const wrapper = await mountAdmin()
-    await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
-    await wrapper.get('[data-testid="btn-mobile-settings"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-settings"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('select.wm-engine-select').exists()).toBe(true)
     const days = wrapper.get('input[max="3650"]')
@@ -320,7 +434,8 @@ describe('WorldMap mobile & desktop layout behavior', () => {
   }
 
   async function openSettings(wrapper: Awaited<ReturnType<typeof mountAdmin>>) {
-    await wrapper.findAll('.wm-topbar button').find(button => button.text() === '定时与设置')!.trigger('click')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-settings"]').trigger('click')
     await flushPromises()
   }
 
@@ -376,16 +491,17 @@ describe('WorldMap mobile & desktop layout behavior', () => {
 
   it('渲染前展示实际维度和额外选项，取消时不发起任务', async () => {
     const wrapper = await mountAdmin()
-    const render = wrapper.get('[data-testid="btn-render-now"]')
-    expect(render.text()).toBe('渲染主世界')
-    await render.trigger('click')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    expect(wrapper.get('[data-testid="btn-render-now"]').text()).toBe('渲染主世界')
+    await wrapper.get('[data-testid="btn-render-now"]').trigger('click')
     await flushPromises()
     expect(api.triggerRenderNow).not.toHaveBeenCalled()
-    await wrapper.findAll('.wm-topbar .wm-dim-btn')[1].trigger('click')
+    await wrapper.get('[data-testid="worldmap-dimension"]').setValue('minecraft:the_nether')
     await wrapper.get('.wm-manual-box__opts input').setValue(true)
-    expect(render.text()).toBe('渲染下界')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    expect(wrapper.get('[data-testid="btn-render-now"]').text()).toBe('渲染下界')
     vi.mocked(confirmAction).mockResolvedValueOnce(true)
-    await render.trigger('click')
+    await wrapper.get('[data-testid="btn-render-now"]').trigger('click')
     await flushPromises()
     expect(confirmAction).toHaveBeenLastCalledWith(expect.objectContaining({
       confirmText: '渲染下界',
@@ -413,6 +529,20 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     return mount(WorldMap, { global: { stubs: globalStubs } })
   }
 
+  it('瓦片索引失败时提供重试并保留当前地图视角', async () => {
+    vi.mocked(api.listWorldTiles).mockRejectedValueOnce(new Error('瓦片服务不可用'))
+    const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
+    await flushPromises()
+    expect(wrapper.get('.wm-map-status').text()).toContain('部分地图数据加载失败')
+    const camera = { centerX: 300, centerZ: 200, pxPerBlock: 2 }
+    wrapper.getComponent(MapCanvas).vm.$emit('update:camera', camera)
+    await wrapper.get('.wm-map-status button').trigger('click')
+    await flushPromises()
+    expect(wrapper.getComponent(MapCanvas).props('camera')).toEqual(camera)
+    expect(wrapper.text()).not.toContain('部分地图数据加载失败')
+    wrapper.unmount()
+  })
+
   it('首次进入与切换维度默认从原点看图，只有点击居中才移到探索范围中心', async () => {
     stubMatchMedia(false)
     const wrapper = mount(WorldMap, { global: { stubs: globalStubs } })
@@ -421,10 +551,11 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     expect(camera()).toMatchObject({ centerX: 0, centerZ: 0 })
     await wrapper.findAll('button').find(b => b.text() === '居中')!.trigger('click')
     expect(camera()).toMatchObject({ centerX: 8, centerZ: 8 })
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
     await wrapper.get('[data-testid="btn-refresh"]').trigger('click')
     await flushPromises()
     expect(camera()).toMatchObject({ centerX: 8, centerZ: 8 })
-    await wrapper.findAll('.wm-dim-btn')[1].trigger('click')
+    await wrapper.get('[data-testid="worldmap-dimension"]').setValue('minecraft:the_nether')
     await flushPromises()
     expect(camera()).toMatchObject({ centerX: 0, centerZ: 0 })
     wrapper.unmount()
@@ -452,6 +583,7 @@ describe('WorldMap mobile & desktop layout behavior', () => {
 
     let resolveIndex!: (value: api.TileListResponse) => void
     tiles.mockReturnValueOnce(new Promise(resolve => { resolveIndex = resolve }))
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
     await wrapper.get('[data-testid="btn-refresh"]').trigger('click')
     await flushPromises()
     expect(tiles).toHaveBeenCalledTimes(2)
@@ -480,10 +612,11 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     await flushPromises()
     vi.mocked(api.getRenderProgress).mockResolvedValueOnce(progress(16)).mockResolvedValueOnce(progress(128))
     vi.mocked(confirmAction).mockResolvedValueOnce(true)
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
     await wrapper.get('[data-testid="btn-render-now"]').trigger('click')
     await flushPromises()
     expect(api.triggerRenderNow).toHaveBeenCalledWith(expect.objectContaining({ dimension_key: 'minecraft:overworld' }))
-    await wrapper.findAll('.wm-dim-btn')[1].trigger('click')
+    await wrapper.get('[data-testid="worldmap-dimension"]').setValue('minecraft:the_nether')
     await flushPromises()
     await vi.advanceTimersByTimeAsync(3000)
     expect(api.listWorldTiles).toHaveBeenCalledTimes(2)
@@ -498,8 +631,8 @@ describe('WorldMap mobile & desktop layout behavior', () => {
     await flushPromises()
     const canvas = wrapper.getComponent(MapCanvas)
     canvas.vm.$emit('update:camera', { centerX: -1, centerZ: 10, pxPerBlock: 0.05 })
-    await wrapper.get('[data-testid="btn-mobile-more"]').trigger('click')
-    await wrapper.get('[data-testid="btn-mobile-refresh"]').trigger('click')
+    await wrapper.get('[data-testid="btn-map-tools"]').trigger('click')
+    await wrapper.get('[data-testid="btn-refresh"]').trigger('click')
     await flushPromises()
     expect(vi.mocked(api.listWorldTiles).mock.calls.map(call => call[1])).toEqual([0, -4, -1])
     expect(canvas.props('camera').pxPerBlock).toBe(0.05)

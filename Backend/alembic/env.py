@@ -12,6 +12,7 @@ from alembic import context
 
 from app.core.config import get_settings
 from app.core.db import Base
+from app.models import home_pins  # noqa: F401  注册首页置顶模型（迁移 0029）
 from app.models import sheet  # noqa: F401  注册 Sheet/SheetRow 模型
 from app.models import user  # noqa: F401  注册 Player 模型
 from app.models import construction  # noqa: F401  注册施工上报层模型（迁移 0017）

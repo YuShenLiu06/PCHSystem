@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { computed, nextTick, onBeforeUnmount, ref, useTemplateRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import {
   buildModLoopbackUrl,
   issueModAuthCode,
@@ -9,12 +8,11 @@ import {
   type ModAuthCodeResponse,
 } from '../../api/identity'
 import { useAuthStore } from '../../stores/auth'
-import { extractApiError } from '../../utils/error'
 import { resolveDisplayName } from '../../utils/identity'
+import { identity_error } from './identity-feedback'
 import './identity.css'
 
 const route = useRoute()
-const router = useRouter()
 const auth = useAuthStore()
 
 const isDone = computed(() => route.query.done === '1')
@@ -40,6 +38,16 @@ const showManualFallback = ref(false)
 const generatingCode = ref(false)
 const manualCode = ref<ModAuthCodeResponse | null>(null)
 const remainingSec = ref(0)
+const error = ref('')
+const copyStatus = ref('')
+const manualHeading = useTemplateRef<HTMLElement>('manualHeading')
+const hasActiveCode = computed(() => !!manualCode.value && remainingSec.value > 0)
+
+async function show_manual(): Promise<void> {
+  showManualFallback.value = true
+  await nextTick()
+  manualHeading.value?.focus()
+}
 let timerId: number | null = null
 let targetVersion = 0
 
@@ -52,17 +60,15 @@ function clearCountdown(): void {
 
 function startCountdown(expiresAtIso: string, fallbackSec: number): void {
   clearCountdown()
-  const targetMs = Date.parse(expiresAtIso)
+  const expiresAt = Date.parse(expiresAtIso)
+  const targetMs = Number.isNaN(expiresAt) ? Date.now() + fallbackSec * 1000 : expiresAt
   const tick = () => {
-    const left = Number.isNaN(targetMs)
-      ? Math.max(0, remainingSec.value - 1)
-      : Math.max(0, Math.ceil((targetMs - Date.now()) / 1000))
+    const left = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000))
     remainingSec.value = left
     if (left <= 0) {
       clearCountdown()
     }
   }
-  remainingSec.value = fallbackSec
   tick()
   if (remainingSec.value > 0) timerId = window.setInterval(tick, 1000)
 }
@@ -77,6 +83,8 @@ async function onAuthorizeLoopback(): Promise<void> {
   if (!modPort.value || !modState.value || generatingCode.value || authorizing.value) return
   const version = targetVersion
   authorizing.value = true
+  error.value = ''
+  copyStatus.value = ''
   try {
     const issued = await issueModAuthCode(modId.value, 120)
     if (version !== targetVersion || issued.mod_id !== modId.value) return
@@ -84,7 +92,7 @@ async function onAuthorizeLoopback(): Promise<void> {
     window.location.href = buildModLoopbackUrl(modPort.value, issued.code, modState.value, returnTo)
   } catch (e: unknown) {
     if (version !== targetVersion) return
-    ElMessage.error(extractApiError(e) ?? '签发授权码失败，请改用下方手动授权码')
+    error.value = identity_error(e, '自动授权失败，可改用一次性授权码。')
     showManualFallback.value = true
   } finally {
     if (version === targetVersion) authorizing.value = false
@@ -95,25 +103,28 @@ async function onGenerateManualCode(): Promise<void> {
   if (generatingCode.value || authorizing.value) return
   const version = targetVersion
   generatingCode.value = true
+  error.value = ''
+  copyStatus.value = ''
   try {
     const issued = await issueModAuthCode(modId.value, 300)
     if (version !== targetVersion || issued.mod_id !== modId.value) return
     manualCode.value = issued
     startCountdown(issued.expires_at, issued.expires_in)
   } catch (e: unknown) {
-    if (version === targetVersion) ElMessage.error(extractApiError(e) ?? '生成授权码失败')
+    if (version === targetVersion) error.value = identity_error(e, '生成授权码失败，请重试。')
   } finally {
     if (version === targetVersion) generatingCode.value = false
   }
 }
 
 async function onCopyCode(): Promise<void> {
-  if (!manualCode.value) return
+  const issued = manualCode.value
+  if (!issued || !hasActiveCode.value || generatingCode.value || authorizing.value) return
   try {
-    await navigator.clipboard.writeText(manualCode.value.code)
-    ElMessage.success('授权码已复制，回到游戏点击「粘贴授权码登录」即可')
+    await navigator.clipboard.writeText(issued.code)
+    if (manualCode.value === issued) copyStatus.value = '已复制授权码。'
   } catch {
-    ElMessage.info('请手动选中上方授权码复制')
+    if (manualCode.value === issued) copyStatus.value = '请选中上方授权码手动复制。'
   }
 }
 
@@ -121,6 +132,8 @@ function invalidateTarget(): void {
   targetVersion++
   clearCountdown()
   manualCode.value = null
+  error.value = ''
+  copyStatus.value = ''
   generatingCode.value = false
   authorizing.value = false
 }
@@ -138,198 +151,139 @@ onBeforeUnmount(invalidateTarget)
 </script>
 
 <template>
-  <div class="pch-mod-auth pch-identity">
-    <!-- 完成页（本机模组 302 回跳） -->
-    <el-card v-if="isDone">
-      <el-result
-        icon="success"
-        title="客户端模组授权成功"
-        sub-title="你现在可以关闭此页面，回到 Minecraft 继续游玩。"
-      >
-        <template #extra>
-          <el-space wrap>
-            <el-button type="primary" @click="router.push('/map')">打开全服地图</el-button>
-            <el-button @click="router.push('/me')">返回我的身份</el-button>
-          </el-space>
-        </template>
-      </el-result>
-    </el-card>
+  <section class="pch-identity" aria-labelledby="mod-auth-title">
+    <template v-if="isDone">
+      <header class="pch-identity__head">
+        <h1 id="mod-auth-title">模组授权成功</h1>
+        <p class="pch-identity__lead">可以关闭此页面，回到 Minecraft。</p>
+      </header>
+      <div class="pch-identity__actions">
+        <RouterLink class="pch-identity__link" to="/map">打开全服地图</RouterLink>
+        <RouterLink class="pch-identity__link" to="/me?panel=account">返回账号与游戏身份</RouterLink>
+      </div>
+    </template>
 
-    <!-- 授权页（回环一键回跳 + 一次性授权码兜底） -->
-    <el-card v-else>
-      <template #header>
-        <div class="pch-mod-auth__header">
-          <span>客户端模组授权</span>
-          <span class="pch-muted">{{ modId }}</span>
-        </div>
-      </template>
+    <template v-else>
+      <header class="pch-identity__head">
+        <h1 id="mod-auth-title">客户端模组授权</h1>
+        <dl class="pch-mod-auth__facts">
+          <div>
+            <dt>账号</dt>
+            <dd>{{ accountDisplayName }}</dd>
+          </div>
+          <div>
+            <dt>模组</dt>
+            <dd><code>{{ modId }}</code></dd>
+          </div>
+        </dl>
+      </header>
 
-      <el-alert
-        v-if="loopbackError"
-        type="warning"
-        show-icon
-        :closable="false"
-        class="pch-mod-auth__block"
-        :title="`自动回跳未完成：${loopbackError}`"
-        description="可在下方生成一次性授权码，复制到游戏内完成登录。"
-      />
-
-      <p class="pch-mod-auth__account">
-        当前账号：<strong>{{ accountDisplayName }}</strong>
+      <p class="pch-identity__lead">
+        授权后，模组可同步你探索过的区块和主动发布的标点，并读取全服地图。实体雷达和私密标点仅保存在本地。请在游戏内自行开启同步。
+      </p>
+      <p v-if="loopbackError" class="pch-identity__error" role="status">
+        自动回跳未完成（{{ loopbackError }}），请使用一次性授权码。
+      </p>
+      <p v-if="error" class="pch-identity__error" role="alert">{{ error }}</p>
+      <p id="mod-code-warning" class="pch-identity__hint">
+        新授权码生成后，此账号在该模组中未使用的旧码将失效。请勿分享授权码。
       </p>
 
-      <el-alert
-        type="info"
-        show-icon
-        :closable="false"
-        class="pch-mod-auth__block"
-        title="授权范围说明"
-      >
-        仅用于同步你探索过的区块坐标、拉取全服共享地图与同步主动发布的标点；绝不上传生物/实体雷达或本地私密标点。全服同步开关仍需你在游戏内主动开启。
-      </el-alert>
-
-      <!-- 主路径：本机回环一键授权 -->
-      <div v-if="hasLoopback" class="pch-mod-auth__loopback">
+      <div v-if="hasLoopback" class="pch-identity__stack">
         <el-button
-          type="primary"
-          size="large"
+          :type="showManualFallback ? 'default' : 'primary'"
           :loading="authorizing"
           :disabled="generatingCode"
-          class="pch-mod-auth__primary-btn"
+          class="pch-identity__primary pch-mod-auth__primary-btn"
+          aria-describedby="mod-code-warning"
           @click="onAuthorizeLoopback"
-        >
-          确认授权并回到 Minecraft
-        </el-button>
-        <div class="pch-mod-auth__fallback-toggle">
-          <el-button
-            v-if="!showManualFallback"
-            link
-            size="small"
-            @click="showManualFallback = true"
-          >
-            改用一次性授权码
-          </el-button>
-        </div>
+        >{{ authorizing ? '授权中…' : '确认授权并回到 Minecraft' }}</el-button>
+        <button
+          v-if="!showManualFallback"
+          class="pch-identity__link"
+          type="button"
+          aria-controls="mod-manual"
+          :aria-expanded="showManualFallback"
+          @click="show_manual"
+        >改用一次性授权码</button>
       </div>
 
-      <!-- 兜底路径：一次性授权码（可复制粘贴回游戏） -->
-      <div v-if="showManualFallback" class="pch-mod-auth__manual">
-        <el-divider v-if="hasLoopback">手动授权</el-divider>
-        <p id="mod-code-warning">生成新码后，此账号在该模组中未使用的旧码将失效</p>
-        <div v-if="manualCode && remainingSec > 0" class="pch-mod-auth__code-box">
-          <div class="pch-mod-auth__code">{{ manualCode.code }}</div>
-          <div class="pch-mod-auth__meta">
-            单次有效 · 剩余 {{ countdownLabel }}
-          </div>
-          <el-space wrap>
-            <el-button type="primary" @click="onCopyCode">复制授权码</el-button>
-            <el-button
-              aria-describedby="mod-code-warning"
-              :loading="generatingCode"
-              :disabled="authorizing"
-              @click="onGenerateManualCode"
-            >重新生成</el-button>
-          </el-space>
+      <section
+        v-show="showManualFallback"
+        id="mod-manual"
+        class="pch-identity__stack"
+        :class="{ 'pch-identity__footer': hasLoopback }"
+        aria-labelledby="mod-manual-title"
+      >
+        <h2 id="mod-manual-title" ref="manualHeading" tabindex="-1">一次性授权码</h2>
+        <div v-if="hasActiveCode && manualCode" class="pch-mod-auth__code-box">
+          <code class="pch-mod-auth__code">{{ manualCode.code }}</code>
+          <p class="pch-identity__hint">单次有效 · 剩余 <span class="pch-mod-auth__timer">{{ countdownLabel }}</span></p>
         </div>
-        <div v-else class="pch-mod-auth__code-empty">
-          <p v-if="manualCode && remainingSec <= 0" class="pch-mod-auth__expired">
-            授权码已过期，请重新生成。
-          </p>
+        <p v-if="hasActiveCode" class="pch-identity__hint">
+          复制后回到 Minecraft，在模组的 PCHSystem 同步界面点击“粘贴授权码登录”。
+        </p>
+        <p v-else-if="manualCode" class="pch-identity__hint" role="status">授权码已过期，请重新生成。</p>
+        <div class="pch-identity__actions">
           <el-button
+            v-if="hasActiveCode"
             type="primary"
-            aria-describedby="mod-code-warning"
+            :disabled="generatingCode || authorizing"
+            @click="onCopyCode"
+          >复制授权码</el-button>
+          <el-button
+            :type="hasActiveCode ? 'default' : 'primary'"
             :loading="generatingCode"
             :disabled="authorizing"
+            aria-describedby="mod-code-warning"
             @click="onGenerateManualCode"
-          >
-            生成授权码
-          </el-button>
+          >{{ generatingCode ? '生成中…' : hasActiveCode ? '重新生成' : '生成授权码' }}</el-button>
         </div>
-        <p v-if="manualCode && remainingSec > 0" class="pch-mod-auth__hint">
-          复制后回到 Minecraft，打开 VoxelMap 的「PCHSystem 同步」界面，点击「粘贴授权码登录」即可，无需输入账号密码。
-        </p>
-      </div>
-    </el-card>
-  </div>
+        <p v-if="copyStatus && hasActiveCode" class="pch-identity__hint" role="status">{{ copyStatus }}</p>
+      </section>
+    </template>
+  </section>
 </template>
 
 <style scoped>
-.pch-mod-auth {
+.pch-mod-auth__facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.pch-mod-auth__facts > div {
   display: flex;
-  flex-direction: column;
-  gap: var(--pch-space-4);
-}
-
-.pch-mod-auth__header {
-  flex-wrap: wrap;
-  gap: 8px;
-  overflow-wrap: anywhere;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.pch-mod-auth__account {
-  overflow-wrap: anywhere;
-  margin: 0 0 12px;
-}
-
-.pch-mod-auth__block {
-  margin-bottom: var(--pch-space-4);
-}
-
-.pch-mod-auth__loopback {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--pch-space-2);
-}
-
-.pch-mod-auth__primary-btn {
-  width: 100%;
-}
-
-.pch-mod-auth__manual {
-  display: flex;
-  flex-direction: column;
   gap: 12px;
 }
 
-.pch-mod-auth__code-box,
-.pch-mod-auth__code-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--pch-space-2);
-  padding: 16px;
-  border-radius: 8px;
-  background: var(--el-fill-color-light);
+.pch-mod-auth__facts dt {
+  flex: none;
+  color: var(--pch-text-muted);
+}
+
+.pch-mod-auth__facts dd {
+  margin: 0;
+}
+
+.pch-mod-auth__code-box {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: var(--pch-radius-md);
+  background: var(--pch-bg-raised);
 }
 
 .pch-mod-auth__code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: clamp(16px, 5.6vw, 24px);
+  padding: 0;
+  font-size: var(--pch-text-lg);
   font-weight: 600;
-  letter-spacing: 0.08em;
-  color: var(--el-color-primary);
+  color: var(--pch-accent);
   user-select: all;
 }
 
-.pch-mod-auth__meta {
-  font-size: var(--pch-text-sm);
-  color: var(--pch-text-muted);
-}
-
-.pch-mod-auth__expired {
-  margin: 0;
-  color: var(--el-color-warning);
-  font-size: var(--pch-text-sm);
-}
-
-.pch-mod-auth__hint {
-  margin: 0;
-  font-size: var(--pch-text-sm);
-  color: var(--pch-text-muted);
-  line-height: 1.6;
+.pch-mod-auth__timer {
+  font-family: var(--pch-font-mono);
+  font-variant-numeric: tabular-nums;
 }
 </style>

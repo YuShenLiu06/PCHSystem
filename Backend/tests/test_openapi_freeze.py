@@ -47,6 +47,9 @@ def test_authed_endpoint_declares_security():
     assert operation["security"], "credit 应声明 security（service-token）"
     assert any("X-Service-Token" in req for req in operation["security"])
     assert operation.get("summary"), "credit 应有中文 summary"
+    directory = spec["paths"]["/v1/map/sync/servers"]["get"]
+    assert directory["security"] == [{"Authorization": []}]
+    assert "parameters" not in directory and "requestBody" not in directory
 
 
 def test_paths_present():
@@ -58,6 +61,9 @@ def test_paths_present():
         "/auth/mod-exchange",
         "/auth/refresh",
         "/me",
+        "/me/contributions",
+        "/me/pins",
+        "/me/project-progress",
         "/me/last_sheet",
         "/healthz",
         "/sheets",
@@ -111,6 +117,7 @@ def test_paths_present():
         "/v1/map/worlds/{dim_key}/versions",
         "/v1/map/worlds/{dim_key}/tiles/{z}/{tx}/{ty}/rollback",
         "/v1/map/sync/chunks",
+        "/v1/map/sync/servers",
         "/v1/map/sync/manifest",
         "/v1/map/waypoints",
         "/v1/map/waypoints/{waypoint_id}",

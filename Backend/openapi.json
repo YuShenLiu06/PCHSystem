@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "HTCMC PCHSystem",
-    "version": "0.11.3"
+    "version": "0.13.0"
   },
   "paths": {
     "/healthz": {
@@ -4163,6 +4163,32 @@
         }
       }
     },
+    "/v1/map/sync/servers": {
+      "get": {
+        "tags": [
+          "worldmap"
+        ],
+        "summary": "获取允许同步的游戏入口（客户端本地匹配）",
+        "operationId": "get_sync_servers_v1_map_sync_servers_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SyncServerDirectory"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      }
+    },
     "/v1/map/sync/chunks": {
       "post": {
         "tags": [
@@ -4252,6 +4278,30 @@
               "default": false,
               "title": "Waypoint Snapshot"
             }
+          },
+          {
+            "name": "include_waypoints",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "是否查询标点，关闭时忽略标点快照请求",
+              "default": true,
+              "title": "Include Waypoints"
+            },
+            "description": "是否查询标点，关闭时忽略标点快照请求"
+          },
+          {
+            "name": "include_tiles",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "是否查询瓦片索引",
+              "default": true,
+              "title": "Include Tiles"
+            },
+            "description": "是否查询瓦片索引"
           }
         ],
         "responses": {
@@ -4668,7 +4718,7 @@
         "tags": [
           "worldmap"
         ],
-        "summary": "查看固定周期刷新设置与最近渲染记录",
+        "summary": "查看地图设置与最近渲染记录（完整游戏入口仅管理员可见）",
         "operationId": "get_map_settings_v1_map_settings_get",
         "responses": {
           "200": {
@@ -4698,7 +4748,7 @@
         "tags": [
           "worldmap"
         ],
-        "summary": "调整固定刷新间隔与开关（仅管理员）",
+        "summary": "调整地图设置与游戏入口（仅管理员）",
         "operationId": "patch_map_settings_v1_map_settings_patch",
         "requestBody": {
           "content": {
@@ -4914,6 +4964,139 @@
         ]
       }
     },
+    "/me/contributions": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "我的施工与材料贡献",
+        "operationId": "get_my_contributions_me_contributions_get",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 365,
+              "minimum": 1,
+              "default": 14,
+              "title": "Days"
+            }
+          },
+          {
+            "name": "day",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "仅返回该北京时间日期的动态",
+              "title": "Day"
+            },
+            "description": "仅返回该北京时间日期的动态"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MyContributionsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要有效的 Web 账号访问令牌"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/me/project-progress": {
+      "get": {
+        "tags": [
+          "me"
+        ],
+        "summary": "批量读取首页项目进度",
+        "operationId": "get_my_project_progress_me_project_progress_get",
+        "security": [
+          {
+            "Authorization": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "sheet_ids",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "maximum": 9223372036854775807,
+                "minimum": 1
+              },
+              "minItems": 1,
+              "maxItems": 4,
+              "title": "Sheet Ids"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectProgress"
+                  },
+                  "title": "Response Get My Project Progress Me Project Progress Get"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "需要有效的 Web 账号访问令牌"
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/me/last_sheet": {
       "get": {
         "tags": [
@@ -4942,6 +5125,76 @@
           },
           {
             "X-Player-UUID": []
+          }
+        ]
+      }
+    },
+    "/me/pins": {
+      "get": {
+        "tags": [
+          "home"
+        ],
+        "summary": "读取首页置顶项目",
+        "operationId": "get_home_pins_me_pins_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HomePins"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
+          }
+        ]
+      },
+      "put": {
+        "tags": [
+          "home"
+        ],
+        "summary": "替换首页置顶项目",
+        "operationId": "put_home_pins_me_pins_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HomePins"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HomePins"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "Authorization": []
           }
         ]
       }
@@ -5984,6 +6237,40 @@
         "title": "ConstructionSettingsUpdate",
         "description": "PATCH body：部分更新（仅给定字段写入 system.settings）。\n\n``model_dump(exclude_unset=True)`` 区分「未提供」与「显式 null」：\n``anti_cheat_threshold=None`` 表示关闭阈值限制（合法写入）。"
       },
+      "ContributionActivity": {
+        "properties": {
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "construction",
+              "materials",
+              "joined"
+            ],
+            "title": "Kind"
+          },
+          "sheet_id": {
+            "type": "integer",
+            "title": "Sheet Id"
+          },
+          "sheet_title": {
+            "type": "string",
+            "title": "Sheet Title"
+          }
+        },
+        "type": "object",
+        "required": [
+          "day",
+          "kind",
+          "sheet_id",
+          "sheet_title"
+        ],
+        "title": "ContributionActivity"
+      },
       "CreditBatchRequest": {
         "properties": {
           "items": {
@@ -6093,6 +6380,31 @@
           "reason"
         ],
         "title": "CreditItem"
+      },
+      "DailyContribution": {
+        "properties": {
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "net_blocks": {
+            "type": "integer",
+            "title": "Net Blocks"
+          },
+          "activity_count": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Activity Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "day",
+          "net_blocks",
+          "activity_count"
+        ],
+        "title": "DailyContribution"
       },
       "DebitBatchRequest": {
         "properties": {
@@ -6323,6 +6635,26 @@
         "type": "object",
         "title": "HTTPValidationError"
       },
+      "HomePins": {
+        "properties": {
+          "sheet_ids": {
+            "items": {
+              "type": "integer",
+              "maximum": 9.223372036854776e+18,
+              "minimum": 1.0
+            },
+            "type": "array",
+            "maxItems": 4,
+            "title": "Sheet Ids",
+            "description": "首页置顶项目 ID，按显示顺序排列"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sheet_ids"
+        ],
+        "title": "HomePins"
+      },
       "JoinRequest": {
         "properties": {
           "sheet_id": {
@@ -6385,6 +6717,42 @@
         ],
         "title": "ManagerRevokeRequest",
         "description": "``DELETE /sheets/{id}/managers``：撤销协管员（account 锚）。\n\n收 ``web_account_id``（非 player_uuid）以匹配存储模型；同一账号下任一 UUID\n都可 self-revoke（B6 守卫：``player.web_account_id is not None`` 显式拒\nNone==None 误匹配——未绑账号玩家不能 self-revoke）。"
+      },
+      "MaterialContribution": {
+        "properties": {
+          "sheet_id": {
+            "type": "integer",
+            "title": "Sheet Id"
+          },
+          "sheet_title": {
+            "type": "string",
+            "title": "Sheet Title"
+          },
+          "item_name": {
+            "type": "string",
+            "title": "Item Name"
+          },
+          "quantity": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Quantity"
+          },
+          "row_updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Row Updated At",
+            "description": "材料清单行最后更新时间"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sheet_id",
+          "sheet_title",
+          "item_name",
+          "quantity",
+          "row_updated_at"
+        ],
+        "title": "MaterialContribution"
       },
       "MeResponse": {
         "properties": {
@@ -6523,6 +6891,42 @@
         ],
         "title": "MyConstructionResult",
         "description": "``GET /me/construction`` 响应：自己当前活跃加入的施工项目。"
+      },
+      "MyContributionsResponse": {
+        "properties": {
+          "daily": {
+            "items": {
+              "$ref": "#/components/schemas/DailyContribution"
+            },
+            "type": "array",
+            "maxItems": 365,
+            "minItems": 1,
+            "title": "Daily"
+          },
+          "materials": {
+            "items": {
+              "$ref": "#/components/schemas/MaterialContribution"
+            },
+            "type": "array",
+            "maxItems": 6,
+            "title": "Materials"
+          },
+          "activity": {
+            "items": {
+              "$ref": "#/components/schemas/ContributionActivity"
+            },
+            "type": "array",
+            "maxItems": 8,
+            "title": "Activity"
+          }
+        },
+        "type": "object",
+        "required": [
+          "daily",
+          "materials",
+          "activity"
+        ],
+        "title": "MyContributionsResponse"
       },
       "MyReportHistoryItem": {
         "properties": {
@@ -7149,6 +7553,40 @@
         "title": "ProgressTimelinePoint",
         "description": "时序快照点（某 account 截至该时刻的累计净放置，迭代 2）。"
       },
+      "ProjectProgress": {
+        "properties": {
+          "sheet_id": {
+            "type": "integer",
+            "title": "Sheet Id"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "constructing",
+              "collecting"
+            ],
+            "title": "Status"
+          },
+          "completed": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Completed"
+          },
+          "required": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Required"
+          }
+        },
+        "type": "object",
+        "required": [
+          "sheet_id",
+          "status",
+          "completed",
+          "required"
+        ],
+        "title": "ProjectProgress"
+      },
       "RefreshRequest": {
         "properties": {
           "refresh_token": {
@@ -7179,6 +7617,68 @@
           "password"
         ],
         "title": "RegisterRequest"
+      },
+      "RegisteredEndpoint": {
+        "properties": {
+          "host": {
+            "type": "string",
+            "title": "Host"
+          },
+          "port": {
+            "type": "integer",
+            "maximum": 65535.0,
+            "minimum": 1.0,
+            "title": "Port",
+            "default": 25565
+          },
+          "shared_proxy": {
+            "type": "boolean",
+            "title": "Shared Proxy",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "host"
+        ],
+        "title": "RegisteredEndpoint"
+      },
+      "RegisteredServer": {
+        "properties": {
+          "map_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+            "title": "Map Id"
+          },
+          "kind": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+            "title": "Kind"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled",
+            "default": false
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/RegisteredEndpoint"
+            },
+            "type": "array",
+            "maxItems": 128,
+            "minItems": 1,
+            "title": "Endpoints"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "map_id",
+          "kind",
+          "endpoints"
+        ],
+        "title": "RegisteredServer"
       },
       "RenderNowRequest": {
         "properties": {
@@ -7499,6 +7999,18 @@
               }
             ],
             "title": "Registry Id"
+          },
+          "item_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Item Name",
+            "description": "方块中文名，未翻译时返回注册名"
           },
           "action": {
             "type": "string",
@@ -8111,6 +8623,48 @@
         ],
         "title": "ScoreLedgerPage",
         "description": "流水分页响应（total 为过滤后总数；排序 id DESC 由 repo 保证）。"
+      },
+      "ServerDirectory": {
+        "properties": {
+          "servers": {
+            "items": {
+              "$ref": "#/components/schemas/RegisteredServer"
+            },
+            "type": "array",
+            "maxItems": 64,
+            "title": "Servers"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "servers",
+          "revision"
+        ],
+        "title": "ServerDirectory"
+      },
+      "ServerDirectoryUpdate": {
+        "properties": {
+          "servers": {
+            "items": {
+              "$ref": "#/components/schemas/RegisteredServer"
+            },
+            "type": "array",
+            "maxItems": 64,
+            "title": "Servers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "servers"
+        ],
+        "title": "ServerDirectoryUpdate"
       },
       "ServerModSourceCreate": {
         "properties": {
@@ -8902,6 +9456,78 @@
           "waypoint_writes_enabled"
         ],
         "title": "SyncManifestResponse"
+      },
+      "SyncServer": {
+        "properties": {
+          "map_id": {
+            "type": "string",
+            "const": "main",
+            "title": "Map Id"
+          },
+          "kind": {
+            "type": "string",
+            "const": "survival",
+            "title": "Kind"
+          },
+          "endpoints": {
+            "items": {
+              "$ref": "#/components/schemas/SyncServerEndpoint"
+            },
+            "type": "array",
+            "title": "Endpoints"
+          }
+        },
+        "type": "object",
+        "required": [
+          "map_id",
+          "kind",
+          "endpoints"
+        ],
+        "title": "SyncServer"
+      },
+      "SyncServerDirectory": {
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "title": "Revision"
+          },
+          "ttl_seconds": {
+            "type": "integer",
+            "title": "Ttl Seconds"
+          },
+          "servers": {
+            "items": {
+              "$ref": "#/components/schemas/SyncServer"
+            },
+            "type": "array",
+            "title": "Servers"
+          }
+        },
+        "type": "object",
+        "required": [
+          "revision",
+          "ttl_seconds",
+          "servers"
+        ],
+        "title": "SyncServerDirectory"
+      },
+      "SyncServerEndpoint": {
+        "properties": {
+          "host": {
+            "type": "string",
+            "title": "Host"
+          },
+          "port": {
+            "type": "integer",
+            "title": "Port"
+          }
+        },
+        "type": "object",
+        "required": [
+          "host",
+          "port"
+        ],
+        "title": "SyncServerEndpoint"
       },
       "TileBatchCoord": {
         "properties": {
@@ -10066,6 +10692,17 @@
             "type": "boolean",
             "title": "Rust Renderer Available",
             "default": false
+          },
+          "server_directory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerDirectory"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅管理员 JWT 可见"
           }
         },
         "type": "object",
@@ -10186,6 +10823,16 @@
               }
             ],
             "title": "Render Engine"
+          },
+          "server_directory": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ServerDirectoryUpdate"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

@@ -56,6 +56,7 @@ export interface UseSheetDetailHandle {
   sheet: Ref<SheetDetail | null>
   loading: Ref<boolean>
   errorMsg: Ref<string>
+  retry: () => Promise<void>
   newRow: Ref<{ item_name: string; registry_id: string; need_qty: number; mode: number; sort_order: number }>
   newSubRow: Ref<Record<number, NewSubRowDraft>>
   rowDrafts: Ref<Record<number, RowDraft>>
@@ -270,6 +271,8 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   }
 
   async function load(): Promise<void> {
+    if (loading.value) return
+    const initial = session
     // SWR：命中缓存则立即渲染（loading 不亮）+ 后台 silentRefresh revalidate。
     // 二次进入同表秒开，规避每进必 fetch 的往返（"后面都快"）。
     const cached = sheetStore.details[sheetId.value]
@@ -277,14 +280,14 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
       errorMsg.value = ''
       applyRefreshedSheet(cached)
       titleDraft.value = cached.title
-      void silentRefresh()
+      void refresh()
       return
     }
     loading.value = true
     errorMsg.value = ''
     try {
       const data = await fetchSheet(sheetId.value)
-      if (data.id !== sheetId.value) return
+      if (initial !== session || data.id !== sheetId.value) return
       sheet.value = data
       titleDraft.value = data.title
       // 初始化行草稿 + 顶层行预初始化「添加子物品」表单
@@ -301,9 +304,9 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
       }
       sheetStore.setDetail(data) // 回填缓存
     } catch (e: unknown) {
-      errorMsg.value = sheetErrorMessage(e)
+      if (initial === session) errorMsg.value = sheetErrorMessage(e)
     } finally {
-      loading.value = false
+      if (initial === session) loading.value = false
     }
   }
 
@@ -358,13 +361,18 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     }
   }
 
-  // 静默刷新（轮询专用）：只换 sheet.value 展示数据（状态/认领人/交付进度），
-  // 不动 rowDrafts / titleDraft / loading / errorMsg —— 避免覆盖拥有者正在编辑的草稿。
-  // 失败直接抛出，交由 usePolling 走 onError + 退避。
   async function silentRefresh(): Promise<void> {
-    if (!sheet.value) return // 首载尚未完成则不抢跑
-    const data = await fetchSheet(sheetId.value)
-    applyRefreshedSheet(data)
+    if (!sheet.value) return
+    const initial = session
+    try {
+      const data = await fetchSheet(sheetId.value)
+      if (initial !== session || data.id !== sheetId.value) return
+      applyRefreshedSheet(data)
+      errorMsg.value = ''
+    } catch (e) {
+      if (initial === session) errorMsg.value = '刷新失败，当前显示上次读取的项目。'
+      throw e
+    }
   }
 
   // 协作 handler 公共骨架：api → applyRefreshedSheet(fetchSheet) → 成功 toast / 失败 error toast。
@@ -773,6 +781,7 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
   // RouterView 无 :key，param-only 变更不重挂载组件；watch 守卫未来跨表导航（当前无此入口，潜伏 gap）
   watch(sheetId, () => {
     session += 1
+    loading.value = false
     sheet.value = null
     editingRowId.value = null
     titleEditing.value = false
@@ -781,12 +790,13 @@ export function useSheetDetail(opts: UseSheetDetailOptions): UseSheetDetailHandl
     managerPickedUuid.value = ''
     void load()
   }, { immediate: false })
-  usePolling(silentRefresh, { intervalMs: DETAIL_INTERVAL_MS })
+  const { refresh } = usePolling(silentRefresh, { intervalMs: DETAIL_INTERVAL_MS })
 
   return {
     sheet,
     loading,
     errorMsg,
+    retry: () => sheet.value ? refresh() : load(),
     newRow,
     newSubRow,
     rowDrafts,

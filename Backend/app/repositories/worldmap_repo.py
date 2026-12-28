@@ -14,7 +14,7 @@ from itertools import islice
 from typing import Optional
 
 from sqlalchemy import and_, delete, func, literal, or_, select, text, tuple_
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.postgresql import array, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -34,6 +34,7 @@ from app.schemas.worldmap import (
     ChunkReportItem,
     DimensionSummary,
     RenderRunBrief,
+    ServerDirectory,
     TileEntry,
     TileTriggerReason,
     TileVersionEntry,
@@ -66,6 +67,7 @@ _SETTING_KEYS: dict[str, str] = {
     "gc_interval_hours": "worldmap.gc_interval_hours",
     "render_engine": "worldmap.render_engine",
 }
+_SERVER_DIRECTORY_KEY = "worldmap.server_directory"
 
 # 客户端上报时间戳防漂移上限：允许超前服务器最多 60s
 _MAX_FUTURE_CLOCK_SKEW = timedelta(seconds=60)
@@ -136,14 +138,30 @@ async def _resolve_names(
 # ===========================================================================
 
 
-async def get_settings_snapshot(session: AsyncSession) -> WorldMapSettings:
+def _parse_server_directory(value: object) -> ServerDirectory:
+    if value is None:
+        return ServerDirectory(revision=0, servers=[])
+    return ServerDirectory.model_validate(value)
+
+
+async def get_server_directory(session: AsyncSession) -> ServerDirectory:
+    value = await session.scalar(
+        select(SystemSetting.value).where(SystemSetting.key == _SERVER_DIRECTORY_KEY)
+    )
+    return _parse_server_directory(value)
+
+
+async def get_settings_snapshot(
+    session: AsyncSession, *, include_server_directory: bool = False
+) -> WorldMapSettings:
     s = get_settings()
-    rows = (
-        await session.execute(
-            select(SystemSetting).where(SystemSetting.key.like("worldmap.%"))
-        )
-    ).scalars().all()
-    db_vals = {r.key: r.value for r in rows}
+    keys = list(_SETTING_KEYS.values())
+    if include_server_directory:
+        keys.append(_SERVER_DIRECTORY_KEY)
+    rows = await session.execute(
+        select(SystemSetting.key, SystemSetting.value).where(SystemSetting.key.in_(keys))
+    )
+    db_vals = dict(rows.all())
 
     def _get(field: str, default: object) -> object:
         return db_vals.get(_SETTING_KEYS[field], default)
@@ -177,13 +195,17 @@ async def get_settings_snapshot(session: AsyncSession) -> WorldMapSettings:
         ),
         render_engine=raw_engine,  # type: ignore[arg-type]
         rust_renderer_available=find_rust_renderer_bin(s.worldmap_rust_bin) is not None,
+        server_directory=(
+            _parse_server_directory(db_vals.get(_SERVER_DIRECTORY_KEY))
+            if include_server_directory else None
+        ),
     )
 
 
 async def update_settings(
     session: AsyncSession, body: WorldMapSettingsUpdate
 ) -> WorldMapSettings:
-    updates = body.model_dump(exclude_none=True)
+    updates = body.model_dump(exclude_none=True, exclude={"server_directory"})
     now = _now_utc()
     for field, val in updates.items():
         key = _SETTING_KEYS[field]
@@ -193,8 +215,26 @@ async def update_settings(
             set_={"value": val, "updated_at": now},
         )
         await session.execute(stmt)
+    if body.server_directory is not None:
+        stmt = pg_insert(SystemSetting).values(
+            key=_SERVER_DIRECTORY_KEY,
+            value={**body.server_directory.model_dump(), "revision": 1},
+            updated_at=now,
+        )
+        next_revision = SystemSetting.value["revision"].as_integer() + 1
+        await session.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[SystemSetting.key],
+                set_={
+                    "value": func.jsonb_set(
+                        stmt.excluded.value, array(["revision"]), func.to_jsonb(next_revision)
+                    ),
+                    "updated_at": now,
+                },
+            )
+        )
     await session.flush()
-    return await get_settings_snapshot(session)
+    return await get_settings_snapshot(session, include_server_directory=True)
 
 
 # ===========================================================================

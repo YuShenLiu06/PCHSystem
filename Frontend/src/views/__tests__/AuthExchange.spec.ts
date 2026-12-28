@@ -7,10 +7,11 @@ import type { AxiosError } from 'axios'
 const mocks = vi.hoisted(() => ({
   replace: vi.fn(),
   warning: vi.fn(),
+  query: {} as Record<string, string>,
 }))
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: { token: 'expired-or-invalid-token' } }),
+  useRoute: () => ({ query: mocks.query }),
   useRouter: () => ({ replace: mocks.replace, push: vi.fn() }),
 }))
 
@@ -36,6 +37,7 @@ function axiosError(status?: number): AxiosError {
 
 describe('AuthExchange.vue · token 兑换失败重定向（#34 + 网络错误提示修正）', () => {
   beforeEach(() => {
+    mocks.query = { token: 'expired-or-invalid-token' }
     mocks.replace.mockReset()
     mocks.warning.mockReset()
     mockedExchangeToken.mockReset()
@@ -68,5 +70,12 @@ describe('AuthExchange.vue · token 兑换失败重定向（#34 + 网络错误�
     await mountAndFlush()
     expect(mocks.warning).not.toHaveBeenCalled()
     expect(mocks.replace).toHaveBeenCalledWith('/login')
+  })
+
+  it('含绑定深链的游戏登录链接失效后，密码登录仍能返回绑定页面', async () => {
+    mocks.query.redirect = '/bind/confirm?code=JY69CX'
+    mockedExchangeToken.mockRejectedValueOnce(axiosError(401))
+    await mountAndFlush()
+    expect(mocks.replace).toHaveBeenCalledWith('/login?redirect=%2Fbind%2Fconfirm%3Fcode%3DJY69CX')
   })
 })

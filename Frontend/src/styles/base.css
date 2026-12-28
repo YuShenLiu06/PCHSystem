@@ -18,7 +18,9 @@ body {
 body {
   font-family: var(--pch-font-sans);
   font-size: var(--pch-text-base);
-  line-height: 1.55;
+  line-height: 1.6;
+  line-break: strict;
+  font-variant-numeric: tabular-nums;
   color: var(--pch-text);
   background-color: var(--pch-bg);
   -webkit-font-smoothing: antialiased;
@@ -39,7 +41,8 @@ h4 {
   color: var(--pch-text-strong);
   font-weight: 500;
   letter-spacing: normal;
-  line-height: 1.25;
+  line-height: 1.4;
+  text-wrap: balance;
 }
 
 h1 {
@@ -126,12 +129,12 @@ kbd {
   width: 100%;
   max-width: var(--pch-content-max);
   margin: 0 auto;
-  padding: var(--pch-space-5) var(--pch-space-4) var(--pch-space-7);
+  padding: var(--pch-space-5) var(--pch-page-gutter) var(--pch-space-7);
 }
 
 @media (max-width: 1024px) {
-  .pch-main {
-    padding: var(--pch-space-4) var(--pch-space-3) var(--pch-space-6);
+  :root {
+    --pch-page-gutter: 20px;
   }
 }
 
@@ -145,7 +148,6 @@ kbd {
   padding-top: var(--pch-space-7);
 }
 
-/* 全幅画布页面（全服世界地图）：突破 1440px 居中容器限制 */
 .pch-main--fullbleed {
   max-width: none;
   margin: 0;
@@ -159,7 +161,8 @@ kbd {
 
 @media (max-width: 820px) {
   :root {
-    --pch-header-h: 46px;
+    --pch-header-h: 56px;
+    --pch-page-gutter: 16px;
   }
 }
 
@@ -233,13 +236,12 @@ kbd {
   display: flex;
   gap: var(--pch-space-2);
   align-items: center;
+  flex-wrap: wrap;
 }
 
 /* 眉标：只在表达真实归属/上下文时用（如所属项目、阶段），不做装饰 */
 .pch-eyebrow {
   font-size: var(--pch-text-2xs);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--pch-text-muted);
   font-family: var(--pch-font-mono);
 }
@@ -325,4 +327,23 @@ kbd {
   font-variant-numeric: tabular-nums;
   font-size: var(--pch-text-xs);
   color: var(--pch-text-muted);
+}
+
+button, input, textarea, select {
+  font-family: inherit;
+  font-variant-numeric: inherit;
+}
+
+:where(button, a, input, summary, [tabindex]) {
+  scroll-margin-block-start: calc(var(--pch-header-h) + 12px);
+}
+
+@media (max-width: 640px) {
+  .pch-main:not(.pch-main--fullbleed, .pch-main--narrow) {
+    padding-block: 16px 32px;
+  }
+
+  .pch-page-head__actions {
+    margin-left: 0;
+  }
 }

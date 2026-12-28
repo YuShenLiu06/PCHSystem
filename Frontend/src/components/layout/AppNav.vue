@@ -18,7 +18,7 @@ interface NavItem {
 }
 
 const ALL_ITEMS: readonly NavItem[] = [
-  { to: '/me', label: '身份' },
+  { to: '/me', label: '首页' },
   { to: '/sheets', label: '项目' },
   { to: '/map', label: '地图' },
   { to: '/parsing/batch', label: '解析投影' },
@@ -66,9 +66,10 @@ function isCurrent(to: string): boolean {
 
 .pch-nav__link {
   position: relative;
-  padding: var(--pch-space-2) var(--pch-space-3);
+  padding: 8px 16px;
+  white-space: nowrap;
   border-radius: var(--pch-radius-md);
-  color: var(--pch-text-muted);
+  color: var(--pch-text);
   font-size: var(--pch-text-base);
   font-weight: 500;
   text-decoration: none;
@@ -85,15 +86,16 @@ function isCurrent(to: string): boolean {
 
 .pch-nav__link.is-current {
   color: var(--pch-accent);
+  font-weight: 600;
 }
 
 /* 当前项下方 2px 方头指示条（对齐徽标的像素语汇，不用圆角/下划线） */
 .pch-nav__link.is-current::after {
   content: '';
   position: absolute;
-  left: var(--pch-space-3);
-  right: var(--pch-space-3);
-  bottom: 2px;
+  left: 16px;
+  right: 16px;
+  bottom: -10px;
   height: 2px;
   background-color: var(--pch-accent);
 }

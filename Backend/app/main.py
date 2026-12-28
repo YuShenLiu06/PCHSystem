@@ -8,6 +8,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from app.api.auth import router as auth_router, top_router
 from app.api.construction import router as construction_router
+from app.api.home_pins import router as home_pins_router
 from app.api.identity import (
     auth_router as identity_auth_router,
     bind_router,
@@ -103,6 +104,7 @@ def create_app() -> FastAPI:
     app.include_router(scoring_router)
     app.include_router(worldmap_router)
     app.include_router(top_router)
+    app.include_router(home_pins_router)
     return app
 
 

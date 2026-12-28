@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { useAuthStore } from '../auth'
+import { useSheetStore } from '../sheet'
 import type { AccountBrief, PlayerBrief } from '../../api/identity'
 
 // Mock localStorage
@@ -62,6 +63,20 @@ describe('auth store', () => {
       expect(store.account).toEqual(account)
       expect(store.isAuthenticated).toBe(true)
     })
+  })
+
+  it('切换账号和退出登录时清空带查看者身份的项目缓存', () => {
+    const auth = useAuthStore()
+    const sheets = useSheetStore()
+    const reset = vi.spyOn(sheets, '$reset')
+    auth.set(tokens, player, account)
+    reset.mockClear()
+    auth.set_identity(player, { ...account, display_name: '新昵称' })
+    expect(reset).not.toHaveBeenCalled()
+    auth.set(tokens, player, { ...account, id: 2 })
+    expect(reset).toHaveBeenCalledTimes(1)
+    auth.clear()
+    expect(reset).toHaveBeenCalledTimes(2)
   })
 
   describe('set', () => {

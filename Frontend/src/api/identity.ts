@@ -158,3 +158,49 @@ export function buildModLoopbackUrl(
   }
   return `http://127.0.0.1:${port}/callback?${params.toString()}`
 }
+
+export interface MyContributions {
+  daily: { day: string; net_blocks: number; activity_count: number }[]
+  activity: {
+    day: string
+    kind: 'construction' | 'materials' | 'joined'
+    sheet_id: number
+    sheet_title: string
+  }[]
+  materials: {
+    sheet_id: number
+    sheet_title: string
+    item_name: string
+    quantity: number
+    row_updated_at: string
+  }[]
+}
+
+export async function get_my_contributions(day?: string): Promise<MyContributions> {
+  const { data } = await http.get<MyContributions>('/me/contributions', { params: { days: day ? 1 : 365, day } })
+  return data
+}
+
+export async function get_home_pins(): Promise<number[]> {
+  const { data } = await http.get<{ sheet_ids: number[] }>('/me/pins')
+  return data.sheet_ids
+}
+
+export async function save_home_pins(sheet_ids: number[]): Promise<number[]> {
+  const { data } = await http.put<{ sheet_ids: number[] }>('/me/pins', { sheet_ids })
+  return data.sheet_ids
+}
+
+export interface ProjectProgress {
+  sheet_id: number
+  status: 'collecting' | 'constructing'
+  completed: number
+  required: number
+}
+
+export async function get_project_progress(sheet_ids: number[]): Promise<ProjectProgress[]> {
+  const params = new URLSearchParams()
+  for (const id of sheet_ids) params.append('sheet_ids', String(id))
+  const { data } = await http.get<ProjectProgress[]>('/me/project-progress', { params })
+  return data
+}
